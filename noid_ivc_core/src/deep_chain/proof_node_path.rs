@@ -66,5 +66,7 @@ pub fn build_proof_node_path_columns(
             paths,
             w_log,
         ),
+        #[cfg(feature = "research-binary-hash")]
+        ProofNodeHashVersion::Blake3 => panic!("binary proof hashes use their Boolean circuit"),
     }
 }

@@ -316,8 +316,9 @@ impl BuildAuthenticatedFieldR1csSeal {
     ///
     /// # Safety
     ///
-    /// Pack preflight must first run [`CompactFieldR1cs::open`]
-    /// successfully over the exact canonical bytes embedded beside this
+    /// Pack preflight must first authenticate the full statement using
+    /// [`CompactFieldR1cs::open`] or [`FieldR1cs::read_artifact`] over the
+    /// exact canonical bytes embedded beside this
     /// value, with exactly `shape` and `statement_digest`, and bind
     /// `canonical_bytes` to that complete immutable payload. Forging this
     /// capability would let proving code trust an unrelated relation identity.
@@ -1572,11 +1573,31 @@ impl FieldR1cs {
         Self::read_artifact_undigested(reader, expected_shape, max_bytes)
     }
 
+    /// Materialize a resident relation from the immutable, build-checked artifact.
+    ///
+    /// # Safety
+    /// `canonical` must be the exact payload authenticated by the build that
+    /// supplied `seal`.
+    pub unsafe fn read_build_authenticated_artifact(
+        canonical: &[u8],
+        seal: BuildAuthenticatedFieldR1csSeal,
+    ) -> Result<Self, FieldR1csArtifactError> {
+        if canonical.len() != seal.canonical_bytes {
+            return Err(FieldR1csArtifactError::BackingLengthMismatch {
+                expected: checked_u64(seal.canonical_bytes)?,
+                actual: checked_u64(canonical.len())?,
+            });
+        }
+        Self::read_artifact_with_established_digest(
+            &mut std::io::Cursor::new(canonical),
+            seal.shape,
+            seal.statement_digest,
+            seal.canonical_bytes,
+        )
+    }
+
     /// Crate-private decode of canonical bytes whose structural identity was
-    /// already established by an opaque core value. Currently the sole caller
-    /// is [`CompactFieldR1cs::decode_resident_authenticated`], whose canonical
-    /// artifact was fully scanned by [`CompactFieldR1cs::open`] before any
-    /// byte-proven zero suffix was trimmed. Keeping this private prevents
+    /// already established by an opaque core value. Keeping this private prevents
     /// filesystem metadata or a caller-seeded digest from becoming an
     /// authentication capability.
     pub(crate) fn read_artifact_with_established_digest<R: Read + ?Sized>(
@@ -3766,6 +3787,37 @@ impl fmt::Debug for CompactFieldR1cs {
 }
 
 impl CompactFieldR1cs {
+    /// Build a compact immutable view of a resident relation. A fresh
+    /// structural scan authenticates the same borrowed rows which are then
+    /// serialized. The caller-seedable digest cache is not consulted.
+    pub fn from_resident(matrix: &FieldR1cs) -> Result<Self, FieldR1csArtifactError> {
+        let shape = crate::proof::FieldShape::of(matrix);
+        let digest = matrix.structural_statement_digest();
+        let mut bytes = Vec::new();
+        matrix.write_artifact(&mut bytes)?;
+        let mut preflight = SeekableFieldR1csArtifact::preflight_header(
+            std::io::Cursor::new(bytes.as_slice()),
+            shape,
+            digest,
+            checked_u64(bytes.len())?,
+        )?;
+        let useful_rows = preflight.useful_rows;
+        let layouts = preflight.layouts;
+        let a = build_compact_matrix_index(&bytes, &mut preflight, layouts[0])?;
+        let b = build_compact_matrix_index(&bytes, &mut preflight, layouts[1])?;
+        drop(preflight);
+        let (backing, matrices) =
+            trim_authenticated_compact_padding(bytes.into_boxed_slice(), layouts, [a, b])?;
+        Ok(Self {
+            backing,
+            shape,
+            useful_rows,
+            statement_digest: digest,
+            matrices,
+            build_authenticated: false,
+        })
+    }
+
     /// Authenticate an immutable canonical artifact and build its small
     /// parallel group index without ever materializing CSR arrays.
     pub fn open(
@@ -5117,12 +5169,29 @@ const DIGEST_SPAN_ROWS: usize = 2048;
 /// length-prefixed rows of `(column, coeff.lo, coeff.hi)` u64 triples.
 fn matrix_span_digests(m: &SparseFieldMatrix) -> Vec<[u8; 32]> {
     use rayon::prelude::*;
+    static EMPTY_SPAN: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
     let n_spans = m.num_rows.div_ceil(DIGEST_SPAN_ROWS);
     (0..n_spans)
         .into_par_iter()
         .map(|s| {
             let r0 = s * DIGEST_SPAN_ROWS;
             let r1 = ((s + 1) * DIGEST_SPAN_ROWS).min(m.num_rows);
+            let offset = m.row_offsets[r0];
+            if r1 - r0 == DIGEST_SPAN_ROWS
+                && m.row_offsets[r1] == offset
+                && offset <= m.col_indices.len()
+                && offset <= m.value_indices.len()
+                && m.row_offsets[r0..=r1]
+                    .iter()
+                    .all(|&boundary| boundary == offset)
+            {
+                return *EMPTY_SPAN.get_or_init(|| {
+                    noid_poseidon2b::native::poseidon2b_hash_byte_slices(
+                        b"NOID/IVC/FIELD-R1CS-SPAN",
+                        &[&[0; 8 * DIGEST_SPAN_ROWS]],
+                    )
+                });
+            }
             let payload: usize = (r0..r1).map(|r| 8 + 24 * m.row_len(r)).sum();
             let mut bytes = Vec::with_capacity(payload);
             for r in r0..r1 {
@@ -6514,6 +6583,21 @@ mod tests {
     }
 
     #[test]
+    fn compact_resident_conversion_authenticates_rows_with_a_poisoned_digest_cache() {
+        let (mut matrix, shape, digest, _) = artifact_fixture(0xC04A_C7A2);
+        matrix.digest_cache = std::sync::OnceLock::new();
+        matrix.seed_statement_digest([0xA7; 32]);
+        let compact = CompactFieldR1cs::from_resident(&matrix).unwrap();
+        assert_eq!(compact.shape(), shape);
+        assert_eq!(compact.statement_digest(), digest);
+        assert_ne!(compact.statement_digest(), matrix.statement_digest());
+        let decoded = compact.decode_resident_authenticated().unwrap();
+        assert_eq!(decoded.a_0, matrix.a_0);
+        assert_eq!(decoded.b_0, matrix.b_0);
+        assert_eq!(decoded.structural_statement_digest(), digest);
+    }
+
+    #[test]
     fn compact_artifact_apply_matches_resident_csr() {
         let (r1cs, shape, digest, bytes) = artifact_fixture(0xC04A_C7A1);
         let compact = CompactFieldR1cs::open(bytes.into_boxed_slice(), shape, digest)
@@ -6526,6 +6610,32 @@ mod tests {
         let z = (0..r1cs.n()).map(|_| rng.f128()).collect::<Vec<_>>();
         assert_eq!(compact.apply_a(&z), r1cs.apply_a(&z));
         assert_eq!(compact.apply_b(&z), r1cs.apply_b(&z));
+    }
+
+    #[test]
+    fn release_build_sealed_resident_accepts_a_wide_dictionary() {
+        let (matrix, witness) = synthetic_satisfiable(16, 16, 31);
+        assert!(matrix.a_0.distinct_values() > STREAMING_FIELD_R1CS_MAX_DICTIONARY_VALUES);
+        let shape = crate::proof::FieldShape::of(&matrix);
+        let digest = matrix.structural_statement_digest();
+        let mut bytes = Vec::new();
+        matrix.write_artifact(&mut bytes).unwrap();
+        let authenticated = FieldR1cs::read_artifact(
+            &mut std::io::Cursor::new(&bytes),
+            shape,
+            digest,
+            bytes.len(),
+        )
+        .unwrap();
+        assert!(authenticated.satisfies(&witness));
+        // SAFETY: the previous call authenticated these exact immutable bytes.
+        let seal = unsafe {
+            BuildAuthenticatedFieldR1csSeal::from_release_build(shape, digest, bytes.len())
+        };
+        let restored =
+            unsafe { FieldR1cs::read_build_authenticated_artifact(&bytes, seal) }.unwrap();
+        assert_eq!(restored.structural_statement_digest(), digest);
+        assert!(restored.satisfies(&witness));
     }
 
     #[test]

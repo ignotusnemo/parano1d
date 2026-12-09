@@ -116,6 +116,20 @@ pub fn hash_leaf(data: &[u8]) -> Hash {
     }
 }
 
+#[inline]
+pub fn hash_leaf_with_version(data: &[u8], version: ProofNodeHashVersion) -> Hash {
+    #[cfg(feature = "research-binary-hash")]
+    if version == ProofNodeHashVersion::Blake3 {
+        static KEY: std::sync::OnceLock<Hash> = std::sync::OnceLock::new();
+        let key = KEY.get_or_init(|| {
+            noid_poseidon2b::native::proof_node::binary_proof_hash_key(POSEIDON_MERKLE_LEAF_TAG)
+        });
+        return *blake3::keyed_hash(key, data).as_bytes();
+    }
+    let _ = version;
+    hash_leaf(data)
+}
+
 /// Hash a pair of children into a parent node (64 B → 32 B, one
 /// feed-forward permutation).
 #[inline]
@@ -172,11 +186,15 @@ pub fn merkle_tree_with_version(
     // 1. Leaves — the tree's dominant hashing volume (leaf payloads outweigh
     // the 32-byte inner nodes), so it runs on the lockstep packed sponge:
     // all leaves share one length, giving an identical absorb schedule.
-    if POSEIDON2B_BATCH_LANES == 1 {
+    #[cfg(feature = "research-binary-hash")]
+    let binary = version == ProofNodeHashVersion::Blake3;
+    #[cfg(not(feature = "research-binary-hash"))]
+    let binary = false;
+    if binary || POSEIDON2B_BATCH_LANES == 1 {
         tree[..num_leaves]
             .par_iter_mut()
             .zip(data.par_chunks(leaf_size))
-            .for_each(|(out, leaf)| *out = hash_leaf(leaf));
+            .for_each(|(out, leaf)| *out = hash_leaf_with_version(leaf, version));
     } else {
         #[cfg(feature = "hash-count")]
         {
@@ -261,7 +279,7 @@ pub fn merkle_tree_sequential_with_version(
     let mut tree: Vec<Hash> = crate::alloc_uninit_vec(total_nodes);
 
     for (i, leaf) in data.chunks(leaf_size).enumerate() {
-        tree[i] = hash_leaf(leaf);
+        tree[i] = hash_leaf_with_version(leaf, version);
     }
     let mut read_start = 0usize;
     let mut read_len = num_leaves;

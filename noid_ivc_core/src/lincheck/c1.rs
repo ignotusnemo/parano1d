@@ -9,6 +9,8 @@ use crate::challenger::Challenger;
 use crate::field::{F128, F256};
 use crate::zerocheck::field_c1::{build_eq_table, lagrange_weights};
 use rayon::prelude::*;
+
+pub mod bitfold;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -204,6 +206,7 @@ pub fn prove_field<Ch: Challenger>(
         circuit,
         point,
         None,
+        false,
         challenger,
     );
     debug_assert!(capture.is_none());
@@ -236,6 +239,7 @@ pub fn prove_field_capturing_fresh<Ch: Challenger>(
         circuit,
         point,
         Some((a_value, b_value)),
+        false,
         challenger,
     );
     (
@@ -243,6 +247,35 @@ pub fn prove_field_capturing_fresh<Ch: Challenger>(
         claim,
         capture.expect("captured C1 lincheck path returns its claim"),
     )
+}
+
+/// C1 lincheck on the same Boolean-valued witness in packed storage.
+/// Matrix coefficients and every transcript operation retain their usual
+/// meaning. Conditional XOR replaces multiplication by a zero or one input.
+#[allow(clippy::too_many_arguments)]
+pub fn prove_bits<Ch: Challenger>(
+    witness: &[F128],
+    m: usize,
+    k_log: usize,
+    k_skip: usize,
+    useful_rows: usize,
+    circuit: &dyn LincheckCircuit,
+    point: &C1QuirkyPoint,
+    challenger: &mut Ch,
+) -> (C1LincheckProof, C1LincheckClaim) {
+    let (proof, claim, _) = prove_field_inner(
+        witness,
+        m,
+        k_log,
+        k_skip,
+        useful_rows,
+        circuit,
+        point,
+        None,
+        true,
+        challenger,
+    );
+    (proof, claim)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -255,6 +288,7 @@ fn prove_field_inner<Ch: Challenger>(
     circuit: &dyn LincheckCircuit,
     point: &C1QuirkyPoint,
     capture_values: Option<(F256, F256)>,
+    packed_bits: bool,
     challenger: &mut Ch,
 ) -> (
     C1LincheckProof,
@@ -266,7 +300,10 @@ fn prove_field_inner<Ch: Challenger>(
     assert!(m >= k_log);
     assert!(k_skip <= k_log);
     assert!(useful_rows <= width);
-    assert_eq!(witness.len(), 1usize << m);
+    assert_eq!(
+        witness.len(),
+        1usize << (m - if packed_bits { 7 } else { 0 })
+    );
     let inner_rest_len = k_log - k_skip;
     assert_eq!(circuit.n_cols(), width);
     assert_eq!(point.x_inner_rest.len(), inner_rest_len);
@@ -288,18 +325,25 @@ fn prove_field_inner<Ch: Challenger>(
     }
 
     let outer_weights = build_eq_table(&point.x_outer);
-    let mut folded_witness = vec![F256::ZERO; width];
-    folded_witness[..useful_rows]
-        .par_iter_mut()
-        .enumerate()
-        .for_each(|(inner, output)| {
-            *output = outer_weights
-                .iter()
-                .enumerate()
-                .fold(F256::ZERO, |sum, (outer, &weight)| {
-                    sum + weight.scale_base(witness[inner + (outer << k_log)])
-                });
-        });
+    let mut folded_witness = if packed_bits {
+        bitfold::fold(witness, width, useful_rows, &outer_weights)
+    } else {
+        let mut folded = vec![F256::ZERO; width];
+        folded[..useful_rows]
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(inner, output)| {
+                *output =
+                    outer_weights
+                        .iter()
+                        .enumerate()
+                        .fold(F256::ZERO, |sum, (outer, &weight)| {
+                            let index = inner + (outer << k_log);
+                            sum + weight.scale_base(witness[index])
+                        });
+            });
+        folded
+    };
 
     let mut rounds = Vec::with_capacity(inner_rest_len);
     let mut sampled = Vec::with_capacity(inner_rest_len);

@@ -16,6 +16,32 @@ pub enum ProofNodeHashVersion {
     #[default]
     FeedForward = 0,
     FixedCapacity = 1,
+    #[cfg(feature = "research-binary-hash")]
+    Blake3 = 2,
+}
+
+#[cfg(feature = "research-binary-hash")]
+pub fn binary_proof_hash_key(tag: DomainTag) -> [u8; 32] {
+    blake3::derive_key("Parano1d binary proof hash research v1", &tag.0)
+}
+
+/// One keyed BLAKE3 chunk-compression step at counter zero, for research
+/// witnesses that expose the intermediate chaining values to a circuit.
+#[cfg(feature = "research-binary-hash")]
+pub fn binary_proof_hash_compress(
+    carry: [u8; 32],
+    block: &[u8; 64],
+    len: u8,
+    flags: u8,
+) -> [u8; 32] {
+    let mut cv =
+        std::array::from_fn(|i| u32::from_le_bytes(carry[4 * i..4 * i + 4].try_into().unwrap()));
+    blake3::platform::Platform::detect().compress_in_place(&mut cv, block, len, 0, flags);
+    let mut bytes = [0; 32];
+    for (out, word) in bytes.chunks_exact_mut(4).zip(cv) {
+        out.copy_from_slice(&word.to_le_bytes());
+    }
+    bytes
 }
 
 impl ProofNodeHashVersion {
@@ -23,6 +49,8 @@ impl ProofNodeHashVersion {
         match self {
             Self::FeedForward => 1,
             Self::FixedCapacity => 2,
+            #[cfg(feature = "research-binary-hash")]
+            Self::Blake3 => panic!("binary proof hashes use their Boolean circuit"),
         }
     }
 
@@ -38,6 +66,13 @@ impl ProofNodeHashVersion {
                 sponge.update(left);
                 sponge.update(right);
                 sponge.finalize_no_pad()
+            }
+            #[cfg(feature = "research-binary-hash")]
+            Self::Blake3 => {
+                let mut input = [0u8; 64];
+                input[..32].copy_from_slice(left);
+                input[32..].copy_from_slice(right);
+                *blake3::keyed_hash(&binary_proof_hash_key(tag), &input).as_bytes()
             }
         }
     }
@@ -59,6 +94,16 @@ impl ProofNodeHashVersion {
                 );
             }
             Self::FixedCapacity => {}
+            #[cfg(feature = "research-binary-hash")]
+            Self::Blake3 => {
+                let key = binary_proof_hash_key(tag);
+                for (pair, out) in pairs.chunks_exact(2).zip(out) {
+                    let mut input = [0u8; 64];
+                    input[..32].copy_from_slice(&pair[0]);
+                    input[32..].copy_from_slice(&pair[1]);
+                    *out = *blake3::keyed_hash(&key, &input).as_bytes();
+                }
+            }
         }
     }
 }

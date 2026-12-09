@@ -3,6 +3,9 @@ name = "noid_poseidon2b"
 version.workspace = true
 edition = "2021"
 
+[features]
+research-binary-hash = ["dep:blake3"]
+
 [dependencies]
 noid_core = { path = "../noid_core" }
 rayon = "1.10"
@@ -11,6 +14,7 @@ serde = { version = "1.0", features = ["derive"] }
 zeroize = { version = "1.8", features = ["zeroize_derive"] }
 bech32 = "0.11"
 hex    = "0.4"
+blake3 = { version = "1", optional = true }
 
 [dev-dependencies]
 static_assertions = "1.1"

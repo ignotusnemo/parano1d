@@ -7,11 +7,17 @@
 //! unnecessary full extension multiplications.
 
 use crate::challenger::Challenger;
-use crate::field::{F128, F256, PHI_8_TABLE};
+use crate::field::{F128, F256, F256Unreduced, PHI_8_TABLE};
 use crate::zerocheck::field::SkipExtender;
 use crate::zerocheck::{K_SKIP, VerifyError};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+
+/// Lossless packed-bit input adapter for the unchanged C1 zerocheck.
+pub mod bitpack;
+
+/// Native quadratic-extension relation values.
+pub mod wide;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct C1ZerocheckClaim {
@@ -34,8 +40,12 @@ pub struct C1ZerocheckProof {
 }
 
 pub(crate) fn build_eq_table(point: &[F256]) -> Vec<F256> {
+    build_scaled_eq_table(point, F256::ONE)
+}
+
+pub(crate) fn build_scaled_eq_table(point: &[F256], scale: F256) -> Vec<F256> {
     let mut out = Vec::with_capacity(1usize << point.len());
-    out.push(F256::ONE);
+    out.push(scale);
     for (index, &challenge) in point.iter().enumerate() {
         let len = 1usize << index;
         out.resize(2 * len, F256::ZERO);
@@ -184,6 +194,53 @@ fn prove_with_fold<C: Challenger>(
     c: &[F128],
     m: usize,
     challenger: &mut C,
+    fold: impl FnMut(&mut Vec<F256>, &mut Vec<F256>, F256),
+) -> (C1ZerocheckProof, C1ZerocheckClaim) {
+    prove_inner::<false, C>(a, b, c, m, 1 << m, challenger, fold)
+}
+
+/// Prove the same relation over columns padded with zeros after `live`.
+pub(crate) fn prove_padded_prefix<C: Challenger>(
+    a: &[F128],
+    b: &[F128],
+    c: &[F128],
+    m: usize,
+    live: usize,
+    challenger: &mut C,
+) -> (C1ZerocheckProof, C1ZerocheckClaim) {
+    debug_assert!(
+        [a, b, c]
+            .iter()
+            .all(|values| values[live..].iter().all(|&x| x == F128::ZERO))
+    );
+    prove_inner::<true, C>(a, b, c, m, live, challenger, fold_pair)
+}
+
+#[derive(Clone, Copy, Default)]
+struct DeferredWeight {
+    lo: F256Unreduced,
+    hi: F256Unreduced,
+}
+
+impl DeferredWeight {
+    #[inline]
+    fn add(&mut self, weight: F256, value: F128) {
+        self.lo ^= weight.lo.mul_unreduced(value);
+        self.hi ^= weight.hi.mul_unreduced(value);
+    }
+
+    fn finish(self) -> F256 {
+        F256::new(self.lo.reduce(), self.hi.reduce())
+    }
+}
+
+fn prove_inner<const DEFERRED: bool, C: Challenger>(
+    a: &[F128],
+    b: &[F128],
+    c: &[F128],
+    m: usize,
+    live: usize,
+    challenger: &mut C,
     mut fold: impl FnMut(&mut Vec<F256>, &mut Vec<F256>, F256),
 ) -> (C1ZerocheckProof, C1ZerocheckClaim) {
     let k_skip = K_SKIP;
@@ -193,8 +250,10 @@ fn prove_with_fold<C: Challenger>(
     assert_eq!(a.len(), length);
     assert_eq!(b.len(), length);
     assert_eq!(c.len(), length);
+    assert!(live <= length);
     let mlv_rounds = m - k_skip;
     let rest_size = 1usize << mlv_rounds;
+    let live_blocks = live.div_ceil(skip_size);
 
     challenger.observe_label(b"history-field-zerocheck-c1");
     let r_rest = challenger.sample_f256_vec(mlv_rounds);
@@ -202,13 +261,15 @@ fn prove_with_fold<C: Challenger>(
 
     let extender = SkipExtender::new(k_skip);
     let chunk = 1usize.max(rest_size / (8 * rayon::current_num_threads().max(1)));
-    let (round1_ab, mut round1_c) = (0..rest_size.div_ceil(chunk))
+    let (round1_ab, mut round1_c) = (0..live_blocks.div_ceil(chunk))
         .into_par_iter()
         .map(|chunk_index| {
             let start = chunk_index * chunk;
-            let end = ((chunk_index + 1) * chunk).min(rest_size);
+            let end = ((chunk_index + 1) * chunk).min(live_blocks);
             let mut ab_accumulator = vec![F256::ZERO; skip_size];
             let mut c_accumulator = vec![F256::ZERO; skip_size];
+            let mut ab_deferred = [DeferredWeight::default(); 1 << K_SKIP];
+            let mut c_deferred = [DeferredWeight::default(); 1 << K_SKIP];
             let mut a_local = vec![F128::ZERO; skip_size];
             let mut b_local = vec![F128::ZERO; skip_size];
             for rest_index in start..end {
@@ -219,9 +280,20 @@ fn prove_with_fold<C: Challenger>(
                 extender.extend_s_to_lambda(&mut a_local);
                 extender.extend_s_to_lambda(&mut b_local);
                 for skip_index in 0..skip_size {
-                    ab_accumulator[skip_index] +=
-                        weight.scale_base(a_local[skip_index] * b_local[skip_index]);
-                    c_accumulator[skip_index] += weight.scale_base(c[base + skip_index]);
+                    let product = a_local[skip_index] * b_local[skip_index];
+                    if DEFERRED {
+                        ab_deferred[skip_index].add(weight, product);
+                        c_deferred[skip_index].add(weight, c[base + skip_index]);
+                    } else {
+                        ab_accumulator[skip_index] += weight.scale_base(product);
+                        c_accumulator[skip_index] += weight.scale_base(c[base + skip_index]);
+                    }
+                }
+            }
+            if DEFERRED {
+                for index in 0..skip_size {
+                    ab_accumulator[index] = ab_deferred[index].finish();
+                    c_accumulator[index] = c_deferred[index].finish();
                 }
             }
             (ab_accumulator, c_accumulator)
@@ -245,15 +317,29 @@ fn prove_with_fold<C: Challenger>(
 
     let skip_weights = lagrange_weights(k_skip, z, 0);
     let fold_at_z = |values: &[F128]| -> Vec<F256> {
-        (0..rest_size)
+        let mut folded = (0..live_blocks)
             .into_par_iter()
             .map(|rest_index| {
                 let base = rest_index * skip_size;
-                (0..skip_size).fold(F256::ZERO, |sum, skip_index| {
-                    sum + skip_weights[skip_index].scale_base(values[base + skip_index])
-                })
+                let values = &values[base..base + skip_size];
+                if DEFERRED {
+                    let mut sum = DeferredWeight::default();
+                    for (&weight, &value) in skip_weights.iter().zip(values) {
+                        sum.add(weight, value);
+                    }
+                    sum.finish()
+                } else {
+                    skip_weights
+                        .iter()
+                        .zip(values)
+                        .fold(F256::ZERO, |sum, (&weight, &value)| {
+                            sum + weight.scale_base(value)
+                        })
+                }
             })
-            .collect()
+            .collect::<Vec<_>>();
+        folded.resize(rest_size, F256::ZERO);
+        folded
     };
     let mut a_mlv = fold_at_z(a);
     let mut b_mlv = fold_at_z(b);
@@ -315,8 +401,17 @@ pub fn verify<C: Challenger>(
     proof: &C1ZerocheckProof,
     challenger: &mut C,
 ) -> Result<C1ZerocheckClaim, VerifyError> {
+    verify_inner(m, proof, challenger, false)
+}
+
+fn verify_inner<C: Challenger>(
+    m: usize,
+    proof: &C1ZerocheckProof,
+    challenger: &mut C,
+    friendly: bool,
+) -> Result<C1ZerocheckClaim, VerifyError> {
     let k_skip = K_SKIP;
-    if m < k_skip + 1 {
+    if m < k_skip + if friendly { 7 } else { 1 } {
         return Err(VerifyError::LogNTooSmall { log_n: m, k_skip });
     }
     let mlv_rounds = m - k_skip;
@@ -340,8 +435,16 @@ pub fn verify<C: Challenger>(
         });
     }
 
-    challenger.observe_label(b"history-field-zerocheck-c1");
-    let r_rest = challenger.sample_f256_vec(mlv_rounds);
+    challenger.observe_label(if friendly {
+        b"history-boolean-zerocheck-c1-research-v1"
+    } else {
+        b"history-field-zerocheck-c1"
+    });
+    let r_rest = if friendly {
+        bitpack::friendly_point(mlv_rounds, challenger)
+    } else {
+        challenger.sample_f256_vec(mlv_rounds)
+    };
     challenger.observe_f256_slice(&proof.round1_ab);
     challenger.observe_f256_slice(&proof.round1_c);
     let z = challenger.sample_f256();
@@ -422,6 +525,56 @@ mod tests {
         let b = rng.f128_vec(1usize << m);
         let c = a.iter().zip(&b).map(|(&x, &y)| x * y).collect();
         (a, b, c)
+    }
+
+    #[test]
+    fn padded_field_prefix_preserves_proof_and_transcript() {
+        let bench = std::env::var_os("NOID_C1_PADDED_PREFIX_BENCH").is_some();
+        let cases: &[(usize, usize)] = if bench {
+            &[(23, 6_634_840); 4]
+        } else {
+            &[
+                (7, 0),
+                (7, 1),
+                (8, 63),
+                (8, 64),
+                (8, 65),
+                (8, 256),
+                (11, 1559),
+            ]
+        };
+        for (index, &(m, live)) in cases.iter().enumerate() {
+            let (mut a, mut b, mut c) = valid_instance(m, 0x5175);
+            for values in [&mut a, &mut b, &mut c] {
+                values[live..].fill(F128::ZERO);
+            }
+            let run = |tuned| {
+                let mut channel = FsLaneChallenger::new_c1(b"field-padded-prefix");
+                let started = std::time::Instant::now();
+                let (proof, claim) = if tuned {
+                    prove_padded_prefix(&a, &b, &c, m, live, &mut channel)
+                } else {
+                    prove(&a, &b, &c, m, &mut channel)
+                };
+                let elapsed = started.elapsed().as_secs_f64();
+                let next = channel.sample_f256();
+                let mut verifier = FsLaneChallenger::new_c1(b"field-padded-prefix");
+                assert_eq!(verify(m, &proof, &mut verifier).unwrap(), claim);
+                assert_eq!(verifier.sample_f256(), next);
+                if bench {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "trial": index, "tuned": tuned, "rows": 1usize << m,
+                            "live_rows": live, "seconds": elapsed,
+                        })
+                    );
+                }
+                (proof, claim, next)
+            };
+            let tuned_first = index % 2 == 1;
+            assert_eq!(run(tuned_first), run(!tuned_first));
+        }
     }
 
     #[test]

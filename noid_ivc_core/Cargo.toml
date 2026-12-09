@@ -9,7 +9,9 @@ description = "Paranoid recursive proof core over GF(2)."
 [features]
 # Count hash invocations via global relaxed atomics. Off by default.
 hash-count = []
-research-typed-state = []
+research-binary-hash = ["dep:blake3", "noid_poseidon2b/research-binary-hash"]
+research-binary-arity = ["research-binary-hash"]
+research-typed-state = ["dep:zstd", "dep:blake3"]
 research-linear-region = []
 # Compile the insecure `RandomChallenger` into a non-test build. Never enable
 # it for builds that produce real proofs.
@@ -23,6 +25,8 @@ serde = { version = "1", features = ["derive"] }
 bincode = "1"
 toml = "0.8"
 memmap2 = "0.9"
+blake3 = { version = "1", optional = true }
+zstd = { version = "0.13", optional = true }
 tempfile = "3"
 
 [dev-dependencies]

@@ -22,6 +22,8 @@
 pub mod bits;
 pub mod challenger;
 pub mod circuit;
+#[cfg(feature = "research-typed-state")]
+pub mod compiled_state;
 pub mod deep_chain;
 pub mod field;
 pub mod field_circuit;

@@ -32,6 +32,8 @@
 
 use std::sync::OnceLock;
 
+pub mod c1;
+
 use crate::field::gf2_8::gf8_reduce;
 use crate::field::{F8, F128, PHI_8_TABLE, mul_by_x, phi8};
 use crate::ntt::InvNttTableByteSingleGf8;

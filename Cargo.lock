@@ -3915,6 +3915,7 @@ name = "noid-ivc-core"
 version = "2.1.1"
 dependencies = [
  "bincode",
+ "blake3",
  "memmap2",
  "noid_core",
  "noid_poseidon2b",
@@ -3923,6 +3924,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "toml",
+ "zstd",
 ]
 
 [[package]]
@@ -4161,6 +4163,7 @@ name = "noid_poseidon2b"
 version = "2.1.1"
 dependencies = [
  "bech32",
+ "blake3",
  "hex",
  "noid_core",
  "rand 0.8.6",

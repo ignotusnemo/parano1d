@@ -26,6 +26,7 @@ pub mod ligerito;
 pub mod pack;
 pub mod ring_switch;
 pub mod tensor_algebra;
+pub mod typed_c1;
 
 pub use basefold::{
     BASEFOLD_RATE_QUARTER_C1_QUERIES, BASEFOLD_UDR_TARGET_BITS, BaseFoldProof,
@@ -36,7 +37,7 @@ pub use basefold::{
 };
 pub use commit::{
     Commitment, LOG_FRI_ARITY, PcsParams, PcsProfile, ProverData, commit, commit_into,
-    compute_fri_arities, prefault_codeword_during,
+    compute_c1_fri_arities, compute_fri_arities, prefault_codeword_during,
 };
 pub use pack::{LOG_PACKING, pack_witness, unpack_witness};
 pub use ring_switch::{RingSwitchProof, SparseEqTensor};

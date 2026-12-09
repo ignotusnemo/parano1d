@@ -30,6 +30,8 @@ pub enum PcsProfile {
     Slim,
     Secure,
     FixedCapacity,
+    #[cfg(feature = "research-binary-hash")]
+    BinaryHash,
 }
 
 impl PcsProfile {
@@ -37,6 +39,8 @@ impl PcsProfile {
         match self {
             Self::Fast | Self::Slim | Self::Secure => merkle::ProofNodeHashVersion::FeedForward,
             Self::FixedCapacity => merkle::ProofNodeHashVersion::FixedCapacity,
+            #[cfg(feature = "research-binary-hash")]
+            Self::BinaryHash => merkle::ProofNodeHashVersion::Blake3,
         }
     }
 
@@ -46,6 +50,8 @@ impl PcsProfile {
             Self::Slim => "slim",
             Self::Secure => "secure",
             Self::FixedCapacity => "fixed_capacity",
+            #[cfg(feature = "research-binary-hash")]
+            Self::BinaryHash => "binary_hash_research",
         }
     }
 
@@ -56,6 +62,8 @@ impl PcsProfile {
             Self::Slim => Some(LigeritoProfile::Slim),
             Self::Secure => Some(LigeritoProfile::Secure),
             Self::FixedCapacity => None,
+            #[cfg(feature = "research-binary-hash")]
+            Self::BinaryHash => None,
         }
     }
 }
@@ -99,6 +107,20 @@ pub fn compute_fri_arities(log_dim: usize) -> Vec<usize> {
         remaining -= a;
     }
     arities
+}
+
+/// Select C1 fold arities for the codeword dimensions and Merkle hash profile.
+pub fn compute_c1_fri_arities(
+    log_dim: usize,
+    log_inv_rate: usize,
+    node_hash: merkle::ProofNodeHashVersion,
+) -> Vec<usize> {
+    #[cfg(feature = "research-binary-arity")]
+    if log_dim == 19 && log_inv_rate == 2 && node_hash == merkle::ProofNodeHashVersion::Blake3 {
+        return vec![4, 4, 3, 4, 4];
+    }
+    let _ = (log_inv_rate, node_hash);
+    compute_fri_arities(log_dim)
 }
 
 /// PCS configuration. Polynomial-basis subspace `{1, x, x², …}` for the NTT.

@@ -1439,7 +1439,10 @@ pub fn verify_with_node_hash<Ch: Challenger>(
         if q.initial_path.len() != k_code {
             return Err(VerifyError::InvalidProofShape);
         }
-        let initial_leaf_hash = merkle::hash_leaf(&f128_slice_to_bytes(&q.initial_leaf));
+        let initial_leaf_hash = merkle::hash_leaf_with_version(
+            &f128_slice_to_bytes(&q.initial_leaf),
+            node_hash_version,
+        );
         if !merkle::verify_merkle_proof_with_version(
             initial_codeword_root,
             &initial_leaf_hash,
@@ -1470,7 +1473,10 @@ pub fn verify_with_node_hash<Ch: Challenger>(
                 return Err(VerifyError::InvalidProofShape);
             }
             let post_leaf_idx = q.position >> arity_0;
-            let post_leaf_hash = merkle::hash_leaf(&f128_slice_to_bytes(&q.post_row_batch_leaf));
+            let post_leaf_hash = merkle::hash_leaf_with_version(
+                &f128_slice_to_bytes(&q.post_row_batch_leaf),
+                node_hash_version,
+            );
             if !merkle::verify_merkle_proof_with_version(
                 &proof.post_row_batch_commit.root,
                 &post_leaf_hash,
@@ -1516,7 +1522,8 @@ pub fn verify_with_node_hash<Ch: Challenger>(
             if q.epoch_paths[i].len() != k_code - cum_arity - next_arity {
                 return Err(VerifyError::InvalidProofShape);
             }
-            let epoch_leaf_hash = merkle::hash_leaf(&f128_slice_to_bytes(leaf));
+            let epoch_leaf_hash =
+                merkle::hash_leaf_with_version(&f128_slice_to_bytes(leaf), node_hash_version);
             if !merkle::verify_merkle_proof_with_version(
                 &proof.round_commitments[i].root,
                 &epoch_leaf_hash,
@@ -1729,7 +1736,7 @@ pub fn prove_c1_with_precomputed_round0_prime_with_node_hash<Ch: Challenger>(
 
     challenger.observe_label(b"history-basefold-c1");
 
-    let arities = crate::pcs::compute_fri_arities(log_dim);
+    let arities = crate::pcs::compute_c1_fri_arities(log_dim, log_inv_rate, node_hash_version);
     debug_assert_eq!(arities.iter().sum::<usize>(), log_dim);
     let (num_fri_commits, tail_layout) = fri_commit_layout(k_code, &arities);
     let mut plaintext_tail = Vec::new();
@@ -2076,7 +2083,7 @@ pub fn verify_c1_with_node_hash<Ch: Challenger>(
     let log_dim = log_msg_len - log_batch_size;
     let k_code = log_dim + log_inv_rate;
     let num_ntts = 1usize << log_batch_size;
-    let arities = crate::pcs::compute_fri_arities(log_dim);
+    let arities = crate::pcs::compute_c1_fri_arities(log_dim, log_inv_rate, node_hash_version);
     let (num_fri_commits, tail_layout) = fri_commit_layout(k_code, &arities);
 
     challenger.observe_label(b"history-basefold-c1");
@@ -2170,7 +2177,10 @@ pub fn verify_c1_with_node_hash<Ch: Challenger>(
             {
                 return Err(VerifyError::InvalidProofShape);
             }
-            let initial_hash = merkle::hash_leaf(&f128_slice_to_bytes(&query.initial_leaf));
+            let initial_hash = merkle::hash_leaf_with_version(
+                &f128_slice_to_bytes(&query.initial_leaf),
+                node_hash_version,
+            );
             if !merkle::verify_merkle_proof_with_version(
                 initial_codeword_root,
                 &initial_hash,
@@ -2194,7 +2204,10 @@ pub fn verify_c1_with_node_hash<Ch: Challenger>(
                     return Err(VerifyError::InvalidProofShape);
                 }
                 let leaf_index = query.position >> first_arity;
-                let leaf_hash = merkle::hash_leaf(&f256_slice_to_bytes(&query.post_row_batch_leaf));
+                let leaf_hash = merkle::hash_leaf_with_version(
+                    &f256_slice_to_bytes(&query.post_row_batch_leaf),
+                    node_hash_version,
+                );
                 if !merkle::verify_merkle_proof_with_version(
                     &proof.post_row_batch_commit.root,
                     &leaf_hash,
@@ -2232,7 +2245,8 @@ pub fn verify_c1_with_node_hash<Ch: Challenger>(
                 if query.epoch_paths[epoch].len() != k_code - cumulative_arity - next_arity {
                     return Err(VerifyError::InvalidProofShape);
                 }
-                let leaf_hash = merkle::hash_leaf(&f256_slice_to_bytes(leaf));
+                let leaf_hash =
+                    merkle::hash_leaf_with_version(&f256_slice_to_bytes(leaf), node_hash_version);
                 if !merkle::verify_merkle_proof_with_version(
                     &proof.round_commitments[epoch].root,
                     &leaf_hash,
