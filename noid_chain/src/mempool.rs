@@ -199,6 +199,10 @@ impl MempoolEntry {
         self.trade.as_ref().map(|entry| entry.intent.as_ref())
     }
 
+    pub fn is_native(&self) -> bool {
+        self.native.is_some() || self.trade.is_some()
+    }
+
     pub fn shared_trade_intent(&self) -> Option<Arc<noid_tx::native_assets::trade::TradeIntent>> {
         self.trade.as_ref().map(|entry| Arc::clone(&entry.intent))
     }

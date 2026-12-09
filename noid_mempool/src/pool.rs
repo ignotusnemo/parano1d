@@ -34,7 +34,7 @@
 //! needs to run the unified block-level SpineGKR + single FRI — the
 //! per-tx wallet work is already done.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
 use tokio::sync::{broadcast, Mutex, Semaphore};
@@ -94,6 +94,44 @@ pub(crate) struct MempoolState {
     pub admitted_input_slots: HashSet<u32>,
     /// Output slot indices currently held by admitted txs. O(1) conflict check.
     pub admitted_output_slots: HashSet<u32>,
+    recent_native: RecentNativeConfirmations,
+}
+
+// Keep already-verified envelopes for the reversible suffix. The signed
+// objects live in RAM and use the same allocation they used in the mempool.
+const MAX_RECENT_NATIVE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_RECENT_NATIVE_ENTRIES: usize = 1024;
+
+#[derive(Default)]
+struct RecentNativeConfirmations {
+    entries: VecDeque<(u64, TxBodyHash, Arc<[u8]>)>,
+    bytes: usize,
+}
+
+impl RecentNativeConfirmations {
+    fn retain(&mut self, mut keep: impl FnMut(&mut u64, TxBodyHash, &Arc<[u8]>) -> bool) {
+        let bytes = &mut self.bytes;
+        self.entries.retain_mut(|(height, hash, envelope)| {
+            let keep = keep(height, *hash, envelope);
+            if !keep {
+                *bytes -= envelope.len();
+            }
+            keep
+        });
+    }
+
+    fn push(&mut self, height: u64, hash: TxBodyHash, envelope: Arc<[u8]>) {
+        if envelope.is_empty() || envelope.len() > MAX_RECENT_NATIVE_BYTES {
+            return;
+        }
+        while self.bytes + envelope.len() > MAX_RECENT_NATIVE_BYTES
+            || self.entries.len() >= MAX_RECENT_NATIVE_ENTRIES
+        {
+            self.bytes -= self.entries.pop_front().unwrap().2.len();
+        }
+        self.bytes += envelope.len();
+        self.entries.push_back((height, hash, envelope));
+    }
 }
 
 /// Mempool policy follows the candidate block, like the producer's activation
@@ -231,6 +269,7 @@ impl AsyncMempool {
             floor,
             admitted_input_slots: HashSet::new(),
             admitted_output_slots: HashSet::new(),
+            recent_native: RecentNativeConfirmations::default(),
         };
         refresh_fee_floor(&mut state, &config, 0);
         let max_permits = if config.auth_verify_workers == 0 {
@@ -741,7 +780,18 @@ impl AsyncMempool {
     ) {
         let mut st = self.state.lock().await;
 
-        // Remove confirmed txs.
+        let finalized_floor =
+            new_height.saturating_sub(noid_chain::consensus::params::CONSENSUS_FINALITY_DEPTH);
+        st.recent_native
+            .retain(|height, _, _| *height > finalized_floor);
+        for hash in confirmed_hashes {
+            if let Some(entry) = st.pool.get(hash).filter(|entry| entry.is_native()) {
+                let envelope = Arc::clone(&entry.intent_bytes);
+                st.recent_native.push(new_height, *hash, envelope);
+            }
+        }
+
+        // Remove confirmed txs after retaining their native envelopes.
         let removed = st.pool.on_block_confirmed(confirmed_hashes);
         for &hash in confirmed_hashes {
             let _ = self.events.send(MempoolEvent::TxConfirmed {
@@ -906,44 +956,42 @@ impl AsyncMempool {
         );
     }
 
-    /// Re-admit transactions that were reclaimed by a chain reorg.
-    ///
-    /// These TXs were in reverted blocks. We log the count for observability
-    /// and evict any that happen to be sitting in the pool already (duplicate
-    /// re-submission race). Full re-admission with fresh authorizations is the
-    /// wallet's responsibility — wallets detect the unconfirmed state via
-    /// wallet scan and resubmit.
-    ///
-    /// NOTE: We do not have the original authorization bytes after a reorg (they
-    /// are not persisted). Durable TX storage could enable
-    /// automatic re-admission without wallet involvement.
-    pub async fn readmit_after_reorg(&self, tx_hashes: Vec<TxBodyHash>) {
-        if tx_hashes.is_empty() {
-            return;
+    /// Apply the replacement view and retry native envelopes from the displaced
+    /// branch. Resolve the recovery candidates before advancing finality.
+    pub async fn on_reorg(
+        &self,
+        reverted: &[TxBodyHash],
+        confirmed: &[TxBodyHash],
+        view: ChainView,
+    ) {
+        let mut orphaned: HashSet<_> = reverted.iter().copied().collect();
+        let mut retry = Vec::new();
+        if !orphaned.is_empty() {
+            let reconfirmed: HashSet<_> = confirmed
+                .iter()
+                .copied()
+                .filter(|hash| orphaned.remove(hash))
+                .collect();
+            let mut st = self.state.lock().await;
+            st.recent_native.retain(|height, hash, envelope| {
+                if reconfirmed.contains(&hash) {
+                    *height = view.tip_height;
+                }
+                if orphaned.remove(&hash) {
+                    retry.push((hash, Arc::clone(envelope)));
+                    false
+                } else {
+                    true
+                }
+            });
         }
-
-        tracing::info!(
-            count = tx_hashes.len(),
-            "reorg: {} TX(s) reclaimed — wallets should resubmit if needed",
-            tx_hashes.len()
-        );
-
-        // Evict any entries with the same hash that may have been re-submitted
-        // concurrently (unlikely but keeps the pool clean).
-        let mut st = self.state.lock().await;
-        let mut removed = false;
-        for hash in &tx_hashes {
-            if st.pool.contains(hash) {
-                st.pool.remove(hash);
-                removed = true;
-                tracing::debug!(?hash, "reorg: removed re-submitted duplicate from pool");
+        self.on_new_block(confirmed, view.tip_height, view).await;
+        for (hash, envelope) in retry {
+            match self.submit_encoded(envelope.to_vec()).await {
+                Ok(_) => tracing::debug!(?hash, "readmitted native intent after reorg"),
+                Err(SubmitError::AlreadyAdmitted(_)) => {}
+                Err(error) => tracing::debug!(?hash, %error, "native intent no longer admissible"),
             }
-        }
-        if removed {
-            let retained_bytes = rebuild_slot_sets(&mut st);
-            refresh_fee_floor(&mut st, &self.config, retained_bytes);
-        } else if st.pool.is_empty() {
-            refresh_fee_floor(&mut st, &self.config, 0);
         }
     }
 
@@ -1516,12 +1564,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn relay_presence_is_nonblocking_and_tracks_reorg_removal() {
+    async fn relay_presence_is_nonblocking_and_tracks_confirmation() {
         let state = ChainState::with_log_slots(6);
-        let pool = AsyncMempool::new(
-            ChainView::new(0, HashMap::new(), 0, state.state),
-            test_config().with_capacity(8),
-        );
+        let view = ChainView::new(0, HashMap::new(), 0, state.state);
+        let pool = AsyncMempool::new(view.clone(), test_config().with_capacity(8));
         let pages = user_pages([0x31; 32], 400, 1);
         let txid = validate_paged_spend(&pages).unwrap().logical_txid;
         assert_eq!(pool.try_contains(&txid), Some(false));
@@ -1539,7 +1585,7 @@ mod tests {
         let (usage, ids) = pool.try_recovery_inventory().unwrap();
         assert_eq!(usage.size, 1);
         assert_eq!(ids, vec![txid]);
-        pool.readmit_after_reorg(vec![txid]).await;
+        pool.on_new_block(&[txid], view.tip_height, view).await;
         assert_eq!(pool.try_contains(&txid), Some(false));
         let (usage, ids) = pool.try_recovery_inventory().unwrap();
         assert_eq!(usage.size, 0);
@@ -1547,30 +1593,130 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reorg_duplicate_removal_releases_slot_reservations() {
-        let state = ChainState::with_log_slots(6);
-        let pool = AsyncMempool::new(
-            ChainView::new(0, HashMap::new(), 0, state.state),
-            test_config().with_capacity(8),
-        );
-        let pages = user_pages([0x31; 32], 400, 1);
-        let txid = validate_paged_spend(&pages).unwrap().logical_txid;
-        let input_slot = pages[0].body.inputs[0].slot_index;
-        let output_slot = pages[0].body.outputs[0].slot_index;
-        {
-            let mut locked = pool.state.lock().await;
-            locked.pool.admit(pages, 0).expect("admit fixture");
-            rebuild_slot_sets(&mut locked);
-            assert!(locked.admitted_input_slots.contains(&input_slot));
-            assert!(locked.admitted_output_slots.contains(&output_slot));
-        }
+    async fn reorg_keeps_a_readmitted_spend_and_its_reservations() {
+        let (pool, view, ids) = fee_test_pool(&[100_000]).await;
+        let reservations = pool.reserved_slots().await;
+        assert!(!reservations.0.is_empty());
+        assert!(!reservations.1.is_empty());
 
-        pool.readmit_after_reorg(vec![txid]).await;
+        pool.on_reorg(&ids, &[], view).await;
 
-        let locked = pool.state.lock().await;
-        assert!(locked.pool.is_empty());
-        assert!(!locked.admitted_input_slots.contains(&input_slot));
-        assert!(!locked.admitted_output_slots.contains(&output_slot));
+        assert_eq!(pool.try_contains(&ids[0]), Some(true));
+        assert_eq!(pool.reserved_slots().await, reservations);
+    }
+
+    #[tokio::test]
+    async fn reorg_rechecks_confirmed_trade_against_the_replacement_epoch() {
+        use noid_chain::consensus::params::V2_1_ACTIVATION_HEIGHT;
+        use noid_chain::consensus::tx_epoch_anchor_height_for_child;
+        use noid_chain::mempool::{BlockSelectionBudget, NativeFinancialBudget};
+        use noid_tx::native_assets::{
+            launch::LaunchSide,
+            trade::{wire::TradeOwnerIntent, TradeIntent, TradePolicy},
+            transition::NativeInputClaim,
+            AssetId,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let Some(height) = V2_1_ACTIVATION_HEIGHT else {
+            return;
+        };
+        let owner = Address([0x33; 32]);
+        let funding = noid_tx::TxInput {
+            slot_index: 7,
+            amount: 1_000_000,
+            creation_id: 2,
+        };
+        let mut state = ChainState::with_log_slots(6);
+        state
+            .state
+            .set_slot(
+                funding.slot_index,
+                SlotValue::with_owner_fields(
+                    funding.amount,
+                    funding.creation_id,
+                    owner.as_fields(),
+                ),
+            )
+            .unwrap();
+        let anchor_height = tx_epoch_anchor_height_for_child(height);
+        let mut anchor = genesis_header();
+        anchor.height = anchor_height;
+        let mut parent = anchor;
+        parent.height = height - 1;
+        parent.log_slots = 6;
+        parent.active_slot_count = 1;
+        parent.alloc_counter = 5;
+        let headers = HashMap::from([(anchor.height, anchor), (parent.height, parent)]);
+        let view = ChainView::new(parent.height, headers, 1, state.state);
+        let budget = BlockSelectionBudget {
+            pages: 8,
+            live_inputs: 8,
+            contract_calls: 0,
+            native_headers: 4,
+            native_records: 4,
+            owner_authorizations: 4,
+            financial: Some(NativeFinancialBudget {
+                actions: 8,
+                definitions: 4,
+                markets: 1,
+                policies: 1,
+                funding: 2,
+                owner_operations: true,
+            }),
+        };
+        let checks = Arc::new(AtomicUsize::new(0));
+        let worker_checks = checks.clone();
+        let config = test_config().with_v21_native_budget(budget);
+        let pool = AsyncMempool::new(view.clone(), config)
+            .with_authorization_verification_executor(Arc::new(move |_| {
+                worker_checks.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }));
+        let intent = TradeIntent {
+            policy: TradePolicy {
+                chain: noid_chain::state::native_assets::native_chain_id(),
+                epoch_anchor: view.user_epoch_anchor_id,
+                owner,
+                asset: AssetId([0x44; 32]),
+                recipient: owner,
+                side: LaunchSide::Buy,
+                gross_input: 100_000,
+                minimum_output: 1,
+                fee_limit: 100_000,
+                valid_from: height,
+                valid_until: height + 5,
+            },
+            funding: vec![NativeInputClaim {
+                input: funding,
+                root: owner,
+                opening: None,
+            }],
+        };
+        let envelope = TradeOwnerIntent {
+            intent,
+            authorization_bytes: vec![1; 16],
+        };
+        let id = pool
+            .submit_encoded(envelope.to_bytes().unwrap())
+            .await
+            .unwrap();
+        pool.on_new_block(&[id], height, view.clone()).await;
+        assert_eq!(pool.try_contains(&id), Some(false));
+
+        pool.on_reorg(&[id], &[id], view.clone()).await;
+        assert_eq!(pool.try_contains(&id), Some(false));
+        pool.on_reorg(&[id], &[], view.clone()).await;
+        assert_eq!(pool.try_contains(&id), Some(true));
+        assert_eq!(checks.load(Ordering::Relaxed), 2);
+
+        pool.on_new_block(&[id], height, view.clone()).await;
+        let mut changed_anchor = view;
+        changed_anchor.user_epoch_anchor_id = [0x55; 32];
+        pool.on_reorg(&[id], &[], changed_anchor).await;
+        assert_eq!(pool.try_contains(&id), Some(false));
+        assert_eq!(checks.load(Ordering::Relaxed), 2);
     }
 
     #[tokio::test]
@@ -1884,7 +2030,7 @@ mod tests {
                 assert_eq!(pool.fee_floor().await, 90_000);
                 for index in 0..8 {
                     if reorg {
-                        pool.readmit_after_reorg(vec![ids[index]]).await;
+                        pool.on_reorg(&[], &ids[index..=index], view.clone()).await;
                     } else {
                         pool.on_new_block(&[ids[index]], tip, view.clone()).await;
                     }
@@ -2025,7 +2171,7 @@ mod tests {
             let (pool, view, ids) = fee_test_pool(&[100_000, 100_000]).await;
             for (index, hash) in ids.iter().enumerate() {
                 if reorg {
-                    pool.readmit_after_reorg(vec![*hash]).await;
+                    pool.on_reorg(&[], &[*hash], view.clone()).await;
                 } else {
                     pool.on_new_block(&[*hash], index as u64 + 1, view.clone())
                         .await;
@@ -2053,7 +2199,7 @@ mod tests {
     #[tokio::test]
     async fn admission_uses_current_fee_floor_not_the_original_quote() {
         let (pool, view, ids) = fee_test_pool(&[9_000]).await;
-        pool.readmit_after_reorg(ids).await;
+        pool.on_new_block(&ids, view.tip_height, view.clone()).await;
         let pages = user_pages(view.user_epoch_anchor_id, 9_000, 1);
         let facts = validate_paged_spend(&pages).unwrap();
         let mut st = pool.state.lock().await;
@@ -2557,6 +2703,7 @@ mod tests {
         headers.insert(mint_height, tip);
         let view = ChainView::new(mint_height, headers, 1, state.state);
         let mempool_state = |view: ChainView| MempoolState {
+            recent_native: Default::default(),
             pool: noid_chain::Mempool::new(16),
             view,
             floor: crate::floor::FeeFloor::new(4),

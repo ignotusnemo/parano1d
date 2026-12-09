@@ -4641,7 +4641,26 @@ async fn apply_exact_suffix_offthread(
                             ExactSuffixApplyError::Other(message)
                         }
                     })?;
-                let reorg = ctx
+                let mut displaced_policies = Vec::new();
+                for height in plan.base().height + 1..=ctx.tip_height() {
+                    if !noid_chain::consensus::params::v2_1_active(height) {
+                        continue;
+                    }
+                    match ctx.store.get_recent_canonical_body_payload(height) {
+                        Ok(Some(bytes)) => match noid_chain::block::payload::BlockBodyPayload::decode(&bytes) {
+                            Ok(body) => displaced_policies.extend(
+                                body.trade_batches()
+                                    .iter()
+                                    .flat_map(|batch| batch.policies())
+                                    .filter_map(|policy| policy.authorization_id().ok()),
+                            ),
+                            Err(error) => tracing::warn!(height, %error, "could not decode displaced trade policies"),
+                        },
+                        Ok(None) => tracing::debug!(height, "displaced block body is unavailable"),
+                        Err(error) => tracing::warn!(height, %error, "could not read displaced trade policies"),
+                    }
+                }
+                let mut reorg = ctx
                     .apply_verified_reorg_suffix_with_applier_indexed(
                         authority,
                         &body_bytes,
@@ -4665,6 +4684,7 @@ async fn apply_exact_suffix_offthread(
                             _ => ExactSuffixApplyError::Other(message),
                         }
                     })?;
+                reorg.reclaimed_tx_hashes.extend(displaced_policies);
 
                 let selection = match apply_wallet.lock() {
                     Ok(guard) => guard.as_ref().map(|wallet| {
@@ -4744,14 +4764,11 @@ async fn apply_exact_suffix_offthread(
         }
         AppliedExactSuffix::Reorg(applied) => {
             mempool
-                .on_new_block(
+                .on_reorg(
+                    &applied.result.reclaimed_tx_hashes,
                     &applied.confirmed_tx_hashes,
-                    applied.view.tip_height,
                     applied.view.clone(),
                 )
-                .await;
-            mempool
-                .readmit_after_reorg(applied.result.reclaimed_tx_hashes.clone())
                 .await;
         }
         AppliedExactSuffix::Live(_) => {}
