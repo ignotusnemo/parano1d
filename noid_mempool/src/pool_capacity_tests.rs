@@ -83,7 +83,7 @@ fn resources_must_fit_one_class_at_the_candidate_height() {
     let Some(h) = V2_ACTIVATION_HEIGHT else {
         return;
     };
-    let limits = MempoolConfig::default().with_v2_block_budgets([
+    let budgets = [
         BlockSelectionBudget {
             pages: 63,
             live_inputs: 504,
@@ -102,7 +102,10 @@ fn resources_must_fit_one_class_at_the_candidate_height() {
             owner_authorizations: 206,
             financial: None,
         },
-    ]);
+    ];
+    let limits = MempoolConfig::default()
+        .with_v2_block_budgets(budgets)
+        .with_proof_hash_block_budgets([None, None, Some(budgets[0])]);
     check_candidate_resources(&limits, h - 2, 128, 1020, 0).unwrap();
     check_candidate_resources(&limits, h - 1, 63, 504, 0).unwrap();
     assert!(matches!(
@@ -117,13 +120,21 @@ fn resources_must_fit_one_class_at_the_candidate_height() {
         Err(SubmitError::NoProofClass { .. })
     ));
     let daily = h + 2880 - 1;
-    assert!(matches!(
-        check_candidate_resources(&limits, daily - 1, 63, 400, 0),
-        Err(SubmitError::InputLimitExceeded {
-            max_inputs: 384,
-            ..
-        })
-    ));
+    let reserved_page = check_candidate_resources(&limits, daily - 1, 63, 400, 0);
+    if noid_chain::consensus::params::PROOF_HASH_ACTIVATION_HEIGHT.is_some_and(|at| daily >= at) {
+        assert!(matches!(
+            reserved_page,
+            Err(SubmitError::NoProofClass { .. })
+        ));
+    } else {
+        assert!(matches!(
+            reserved_page,
+            Err(SubmitError::InputLimitExceeded {
+                max_inputs: 384,
+                ..
+            })
+        ));
+    }
     check_candidate_resources(&limits, daily, 63, 400, 0).unwrap();
     check_candidate_resources(&limits, h - 2, 64, 505, 0).unwrap();
     assert!(matches!(

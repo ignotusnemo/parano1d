@@ -687,7 +687,7 @@ pub(crate) fn v2_full_selection_budget(
     }
 }
 
-fn v2_selection_budget(
+pub(crate) fn v2_selection_budget(
     config: noid_recursive::acceptance::history_step::v2::V2Config,
     height: u64,
 ) -> noid_chain::mempool::BlockSelectionBudget {

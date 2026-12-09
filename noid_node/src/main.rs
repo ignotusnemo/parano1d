@@ -2181,6 +2181,12 @@ async fn main() -> anyhow::Result<()> {
     {
         mempool_config = mempool_config.with_v21_native_budget(budget);
     }
+    if let Some(budgets) = history_step_runtime
+        .as_deref()
+        .and_then(|runtime| runtime.proof_hash_admission_budgets())
+    {
+        mempool_config = mempool_config.with_proof_hash_block_budgets(budgets);
+    }
     let mempool = AsyncMempool::new(view, mempool_config)
         .with_authorization_verification_executor(authorization_verification_executor);
     tracing::debug!("mempool ready");

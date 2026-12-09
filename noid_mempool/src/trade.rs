@@ -4,6 +4,7 @@
 //! Admission and retention of independently authorized funded trade policies.
 
 use super::*;
+use noid_chain::consensus::params::owner_authorization_version;
 use noid_chain::mempool::trade_policy_resources;
 use noid_tx::native_assets::trade::{wire::TradeOwnerIntent, TradeIntent};
 
@@ -38,6 +39,7 @@ impl AsyncMempool {
             let state = self.state.lock().await;
             check_limits(&envelope.intent, &state, &self.config, bytes.len(), id)?
         };
+        let version = owner_authorization_version(height);
         let intent = envelope.intent.clone();
         let authorization = envelope.authorization_bytes.clone();
         let executor = Arc::clone(&self.auth_verify_executor);
@@ -56,7 +58,7 @@ impl AsyncMempool {
                     epoch,
                     height,
                     &bundle,
-                    noid_tx::OwnerAuthorizationVersion::V4,
+                    version,
                 )
                 .map_err(|error| error.to_string())
             }))
@@ -65,7 +67,13 @@ impl AsyncMempool {
         .map_err(|error| SubmitError::Internal(format!("spawn_blocking: {error}")))?
         .map_err(SubmitError::InvalidProof)?;
         let mut state = self.state.lock().await;
-        check_limits(&envelope.intent, &state, &self.config, bytes.len(), id)?;
+        let (current_height, _) =
+            check_limits(&envelope.intent, &state, &self.config, bytes.len(), id)?;
+        if owner_authorization_version(current_height) != version {
+            return Err(SubmitError::InvalidProof(
+                "authorization profile changed during verification".into(),
+            ));
+        }
         let tip = state.view.tip_height;
         let projected = state.pool.total_intent_bytes().saturating_add(bytes.len());
         match state.pool.admit_trade(envelope, tip) {

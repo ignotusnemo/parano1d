@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 
 use noid_chain::{
+    consensus::params::owner_authorization_version,
     state::native_assets::{
         trade::{
             apply_prepared_trade_batch, prepare_trade_batch_at_log_slots,
@@ -19,10 +20,7 @@ use noid_gkr::wallet_authorization::{
     verify_native_trade_authorization, WalletAuthorizationBundle,
 };
 use noid_poseidon2b::primitives::TxBodyHash;
-use noid_tx::{
-    native_assets::trade::{batch::TradeBatch, sequencing::TradeBoundary},
-    OwnerAuthorizationVersion,
-};
+use noid_tx::native_assets::trade::{batch::TradeBatch, sequencing::TradeBoundary};
 
 #[derive(Debug, Clone)]
 pub struct TradeAuthorization {
@@ -124,6 +122,7 @@ fn verify_authorizations(
     authorizations: Vec<TradeAuthorization>,
 ) -> Result<AuthorizedTradeBatch, TradePreparationError> {
     let boundary = prepared.boundary();
+    let version = owner_authorization_version(boundary.height);
     if authorizations.len() != batch.policies().len() {
         return Err(TradePreparationError::AuthorizationSet);
     }
@@ -150,7 +149,7 @@ fn verify_authorizations(
             boundary.epoch_anchor,
             boundary.height,
             &authorization.bundle,
-            OwnerAuthorizationVersion::V4,
+            version,
         )
         .map_err(|_| TradePreparationError::Authorization)?;
         authorizations.push(authorization);

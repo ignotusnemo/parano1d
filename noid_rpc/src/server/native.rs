@@ -62,11 +62,6 @@ async fn prepare(
     let mut reserved = handler.mempool.reserved_slots().await;
     reserved.0.extend(reserved.1);
     let floor = handler.mempool.fee_floor().await;
-    let budget = handler
-        .history_step_runtime
-        .as_deref()
-        .and_then(|runtime| runtime.v21_native_admission_budget())
-        .ok_or_else(|| rpc_err("native runtime unavailable"))?;
     let utxos = handler.wallet.list_utxos();
     let snapshot = if matches!(request, NativeWalletRequest::Trade { .. }) {
         let mut chain = handler.chain.write().await;
@@ -93,6 +88,7 @@ async fn prepare(
         None
     };
     let chain = Arc::clone(&handler.chain).read_owned().await;
+    let budget = native_candidate_budget(handler, chain.tip_height())?;
     tokio::task::spawn_blocking(move || {
         if let (Some(snapshot), Some(pending)) = (&snapshot, &pending) {
             if chain.tip_header() != &snapshot.parent {
@@ -123,16 +119,25 @@ async fn prepare(
     .map_err(rpc_err)
 }
 
+fn native_candidate_budget(
+    handler: &RpcHandler,
+    parent_height: u64,
+) -> RpcResult<noid_chain::mempool::BlockSelectionBudget> {
+    let height = parent_height
+        .checked_add(1)
+        .ok_or_else(|| rpc_err("height exhausted"))?;
+    handler
+        .history_step_runtime
+        .as_deref()
+        .and_then(|runtime| runtime.native_selection_budget_at(height))
+        .ok_or_else(|| rpc_err("native runtime unavailable"))
+}
+
 async fn prepare_current_native(
     handler: &RpcHandler,
     request: NativeWalletRequest,
 ) -> RpcResult<planner::Prepared> {
     reconcile_pending(handler).await?;
-    let budget = handler
-        .history_step_runtime
-        .as_deref()
-        .and_then(|runtime| runtime.v21_native_admission_budget())
-        .ok_or_else(|| rpc_err("native runtime unavailable"))?;
     let deadline = Instant::now() + Duration::from_secs(30);
     let (chain, mut reservations) = loop {
         let chain = Arc::clone(&handler.chain).read_owned().await;
@@ -151,6 +156,7 @@ async fn prepare_current_native(
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
+    let budget = native_candidate_budget(handler, chain.tip_height())?;
     let activation = handler.wallet.preview_active_reload().map_err(rpc_err)?;
     let snapshot = chain
         .store

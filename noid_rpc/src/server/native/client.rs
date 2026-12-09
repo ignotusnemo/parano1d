@@ -127,11 +127,6 @@ pub(in crate::server) async fn prepare(
     }
     let owner = parse_address_param(&owner)?;
     let expected = expected_parent_hash.as_deref().map(digest).transpose()?;
-    let budget = handler
-        .history_step_runtime
-        .as_deref()
-        .and_then(|runtime| runtime.v21_native_admission_budget())
-        .ok_or_else(|| rpc_err("native runtime unavailable"))?;
     let projection = if matches!(request, NativeWalletRequest::Trade { .. }) {
         let mut chain = handler.chain.write().await;
         Some(
@@ -167,6 +162,7 @@ pub(in crate::server) async fn prepare(
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
+    let budget = native_candidate_budget(handler, chain.tip_height())?;
     let pending = if let Some(snapshot) = &projection {
         Some(
             handler

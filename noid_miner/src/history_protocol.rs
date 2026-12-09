@@ -470,6 +470,27 @@ impl HistoryProtocolRuntime {
         ))
     }
 
+    pub fn native_selection_budget_at(
+        &self,
+        height: u64,
+    ) -> Option<noid_chain::mempool::BlockSelectionBudget> {
+        let config = self.finance_config_at(height)?;
+        config.is_active(v21::Class::Native).then(|| {
+            crate::template::v2_selection_budget(config.class(v21::Class::Native), height)
+        })
+    }
+
+    pub fn proof_hash_admission_budgets(
+        &self,
+    ) -> Option<[Option<noid_chain::mempool::BlockSelectionBudget>; 3]> {
+        let config = self.proof_hash_config()?;
+        Some(v21::Class::ALL.map(|class| {
+            config
+                .is_active(class)
+                .then(|| crate::template::v2_full_selection_budget(config.class(class)))
+        }))
+    }
+
     pub fn prepare_matrix_cache(
         &self,
         class: noid_recursive::CanonicalHistoryStepClassId,
