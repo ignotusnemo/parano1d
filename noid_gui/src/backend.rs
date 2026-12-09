@@ -1442,9 +1442,12 @@ impl Backend {
             .arg(mode.cli_value())
             .arg("--log")
             .arg(config.log_level.as_str())
-            .stdin(Stdio::null())
+            // The supervisor owns the write end for as long as the GUI lives,
+            // including application quits that bypass window close events.
+            .stdin(Stdio::piped())
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(log_error))
+            .env("PARANO1D_EXIT_ON_STDIN_EOF", "1")
             .env("NO_COLOR", "1");
         if genesis {
             command.arg("--genesis");

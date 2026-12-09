@@ -2683,8 +2683,26 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
+    // The GUI keeps its child stdin open for the lifetime of the app.
+    let parent_pipe = if std::env::var_os("PARANO1D_EXIT_ON_STDIN_EOF").as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+    {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        // A detached thread lets Ctrl-C and RPC stop finish even if the GUI
+        // still holds the pipe open. Tokio waits for its blocking tasks on exit.
+        std::thread::Builder::new()
+            .name("gui-parent-pipe".into())
+            .spawn(move || {
+                let result = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+                let _ = sender.send(result);
+            })
+            .context("watch GUI parent pipe")?;
+        Some(receiver)
+    } else {
+        None
+    };
+
     // --- Shutdown ---
-    // Wait for either Ctrl-C or a `paranoid_stop` RPC call.
     let fatal_runtime_error = tokio::select! {
         _ = tokio::signal::ctrl_c() => {
             tracing::info!("Ctrl-C received");
@@ -2692,6 +2710,19 @@ async fn main() -> anyhow::Result<()> {
         }
         _ = rpc_stop_rx => {
             tracing::info!("stop command received via RPC");
+            None
+        }
+        result = async {
+            match parent_pipe {
+                Some(receiver) => receiver.await,
+                None => std::future::pending().await,
+            }
+        } => {
+            match result {
+                Ok(Ok(_)) => tracing::info!("GUI parent pipe closed"),
+                Ok(Err(error)) => tracing::warn!(%error, "GUI parent pipe failed"),
+                Err(error) => tracing::warn!(%error, "GUI parent pipe watcher stopped"),
+            }
             None
         }
         result = &mut p2p_task => {
