@@ -50,6 +50,8 @@ pub struct HistoryProtocolRuntime {
     authorization: Option<Arc<v2::Runtime>>,
     finance: Option<Arc<v21::Runtime>>,
     proof_hash: Option<Arc<v21::Runtime>>,
+    #[cfg(feature = "research-packed-native")]
+    packed_proof_hash: Option<Arc<v21::PackedNativeRuntime>>,
     proof_hash_ghost: OnceLock<Result<Arc<legacy::PreparedHistoryStepGhostAuthorization>, String>>,
     authorization_ghost:
         OnceLock<Result<Arc<legacy::PreparedHistoryStepGhostAuthorization>, String>>,
@@ -90,6 +92,8 @@ impl HistoryProtocolRuntime {
             authorization: None,
             finance: None,
             proof_hash: None,
+            #[cfg(feature = "research-packed-native")]
+            packed_proof_hash: None,
             proof_hash_ghost: OnceLock::new(),
             authorization_ghost: OnceLock::new(),
             origins: Mutex::new(VecDeque::new()),
@@ -178,6 +182,10 @@ impl HistoryProtocolRuntime {
         mut self,
         runtime: Option<Arc<v21::Runtime>>,
     ) -> Result<Self, String> {
+        #[cfg(feature = "research-packed-native")]
+        if self.packed_proof_hash.is_some() {
+            return Err("proof-hash runtime is already configured".into());
+        }
         match (params::PROOF_HASH_ACTIVATION_HEIGHT, runtime.as_ref()) {
             (None, None) => (),
             (Some(height), Some(next)) => {
@@ -200,6 +208,50 @@ impl HistoryProtocolRuntime {
         Ok(self)
     }
 
+    #[cfg(feature = "research-packed-native")]
+    pub fn with_packed_proof_hash_runtime(
+        mut self,
+        packed: Arc<v21::PackedNativeRuntime>,
+    ) -> Result<Self, String> {
+        if self.proof_hash_runtime().is_some() {
+            return Err("proof-hash runtime is already configured".into());
+        }
+        let height = params::PROOF_HASH_ACTIVATION_HEIGHT
+            .ok_or("packed proof-hash activation is unscheduled")?;
+        let previous = self
+            .finance
+            .as_ref()
+            .ok_or("proof-hash predecessor bank unavailable")?;
+        let config = packed.runtime().bank().config();
+        let expected = previous
+            .bank()
+            .config()
+            .with_packed_native_update(height, config.class(v21::Class::Native))
+            .map_err(|error| error.to_string())?;
+        if config != expected {
+            return Err("packed proof-hash bank differs from the executable schedule".into());
+        }
+        self.packed_proof_hash = Some(packed);
+        Ok(self)
+    }
+
+    fn proof_hash_runtime(&self) -> Option<&v21::Runtime> {
+        #[cfg(feature = "research-packed-native")]
+        if let Some(packed) = &self.packed_proof_hash {
+            return Some(packed.runtime());
+        }
+        self.proof_hash.as_deref()
+    }
+
+    #[cfg(feature = "research-packed-native")]
+    pub(crate) fn packed_proof_hash_at(&self, height: u64) -> Option<&v21::PackedNativeRuntime> {
+        if params::PROOF_HASH_ACTIVATION_HEIGHT.is_some_and(|at| height >= at) {
+            self.packed_proof_hash.as_deref()
+        } else {
+            None
+        }
+    }
+
     pub fn uses_finance_runtime(&self, height: u64) -> bool {
         self.finance.is_some() && params::v2_1_active(height)
     }
@@ -209,8 +261,7 @@ impl HistoryProtocolRuntime {
             return Err("native runtime requested before activation".into());
         }
         if params::PROOF_HASH_ACTIVATION_HEIGHT.is_some_and(|at| height >= at) {
-            self.proof_hash
-                .as_deref()
+            self.proof_hash_runtime()
                 .ok_or_else(|| "scheduled proof-hash runtime unavailable".into())
         } else {
             self.finance
@@ -224,8 +275,7 @@ impl HistoryProtocolRuntime {
     }
 
     pub fn proof_hash_config(&self) -> Option<v21::Config> {
-        self.proof_hash
-            .as_ref()
+        self.proof_hash_runtime()
             .map(|runtime| runtime.bank().config())
     }
 
@@ -475,9 +525,9 @@ impl HistoryProtocolRuntime {
         height: u64,
     ) -> Option<noid_chain::mempool::BlockSelectionBudget> {
         let config = self.finance_config_at(height)?;
-        config.is_active(v21::Class::Native).then(|| {
-            crate::template::v2_selection_budget(config.class(v21::Class::Native), height)
-        })
+        config
+            .is_active(v21::Class::Native)
+            .then(|| crate::template::v2_selection_budget(config.class(v21::Class::Native), height))
     }
 
     pub fn proof_hash_admission_budgets(
@@ -604,8 +654,7 @@ impl HistoryProtocolRuntime {
                 .as_deref()
                 .ok_or("proof-hash predecessor bank unavailable")?;
             let next = self
-                .proof_hash
-                .as_deref()
+                .proof_hash_runtime()
                 .ok_or("scheduled proof-hash runtime unavailable")?;
             let checked = certificate
                 .verify(previous, previous_origin.v21()?, next.bank())
@@ -976,6 +1025,18 @@ impl HistoryProtocolRuntime {
         if !params::v2_active(height) {
             return Ok(None);
         }
+        #[cfg(feature = "research-packed-native")]
+        if let Some(packed) = self.packed_proof_hash_at(height) {
+            return v21::PackedTerminal::decode(
+                packed.runtime(),
+                packed.source(),
+                packed.compression(),
+                bytes,
+            )
+            .and_then(|terminal| terminal.claimed_origin(packed.runtime()))
+            .map(|origin| Some(origin.into()))
+            .map_err(|error| error.to_string());
+        }
         if self.uses_finance_runtime(height) {
             let runtime = self.finance_at(height)?;
             v21::decode_terminal(runtime, bytes)
@@ -1088,6 +1149,41 @@ impl HistoryProtocolRuntime {
         header: &BlockHeader,
         epoch: &BlockHeader,
     ) -> Result<(), String> {
+        let started = std::time::Instant::now();
+        let report_finance_verification = || {
+            if std::env::var_os("NOID_BENCH_PHASES").is_some() {
+                tracing::info!(
+                    height = header.height,
+                    terminal_bytes = bytes.len(),
+                    verify_ms = started.elapsed().as_secs_f64() * 1000.0,
+                    "local benchmark verification"
+                );
+            }
+        };
+        #[cfg(feature = "research-packed-native")]
+        if let Some(packed) = self.packed_proof_hash_at(header.height) {
+            let runtime = packed.runtime();
+            let terminal =
+                v21::PackedTerminal::decode(runtime, packed.source(), packed.compression(), bytes)
+                    .map_err(|error| error.to_string())?;
+            let requested = terminal
+                .claimed_origin(runtime)
+                .map_err(|error| error.to_string())?;
+            let origin = self.verified_origin(&requested.into())?;
+            terminal
+                .verify(
+                    runtime,
+                    packed.source(),
+                    packed.compression(),
+                    origin.v21()?,
+                    header,
+                    epoch,
+                )
+                .map_err(|error| error.to_string())?;
+            self.retain_origin(&origin)?;
+            report_finance_verification();
+            return Ok(());
+        }
         if self.uses_finance_runtime(header.height) {
             let runtime = self.finance_at(header.height)?;
             let terminal = v21::decode_terminal(runtime, bytes).map_err(|e| e.to_string())?;
@@ -1099,6 +1195,7 @@ impl HistoryProtocolRuntime {
             let _accepted = v21::verify_terminal(runtime, origin.v21()?, &terminal, header, epoch)
                 .map_err(|e| e.to_string())?;
             self.retain_origin(&origin)?;
+            report_finance_verification();
         } else if params::v2_active(header.height) {
             let runtime = self.v2_at(header.height)?;
             let terminal = v2::decode_terminal(runtime, bytes).map_err(|e| e.to_string())?;

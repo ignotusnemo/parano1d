@@ -10,6 +10,11 @@ isolated-v2-fork-testnet = ["isolated-v1-1-testnet", "noid_chain/isolated-v2-for
 isolated-v2-1-fork-testnet = ["isolated-v2-fork-testnet", "noid_chain/isolated-v2-1-fork-testnet"]
 isolated-authorization-fork-testnet = ["isolated-v2-1-fork-testnet", "noid_chain/isolated-authorization-fork-testnet"]
 isolated-proof-hash-fork-testnet = ["isolated-v2-1-fork-testnet", "noid_chain/isolated-proof-hash-fork-testnet"]
+isolated-packed-native-fork-testnet = [
+    "isolated-proof-hash-fork-testnet",
+    "noid_miner/research-packed-native",
+    "noid_p2p/isolated-loopback",
+]
 # A later executable keeps old verifier metadata and pinned retirement keys,
 # while omitting both old matrices. It requires an authenticated fork origin.
 retired-history = []

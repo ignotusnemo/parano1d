@@ -4,6 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+research-packed-native = [
+    "noid-ivc-core/research-linear-region",
+    "noid_recursive/research-wide-state",
+    "noid_recursive/research-binary-tail-batch",
+    "noid_recursive/research-static-wallet-constants",
+    "noid_recursive/research-financial-route-prefix",
+]
+
 [dependencies]
 noid_chain    = { path = "../noid_chain" }
 noid_core     = { path = "../noid_core" }

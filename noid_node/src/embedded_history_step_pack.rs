@@ -218,11 +218,48 @@ pub fn embedded_finance_runtime() -> Result<
     load_embedded_capacity_bank(GENERATED_V21_PACK.as_ref())
 }
 
+#[cfg(not(feature = "isolated-packed-native-fork-testnet"))]
 pub fn embedded_proof_hash_runtime() -> Result<
     Option<std::sync::Arc<noid_recursive::acceptance::history_step::v2::capacity_banked::Runtime>>,
     String,
 > {
     load_embedded_capacity_bank(GENERATED_PROOF_HASH_PACK.as_ref())
+}
+
+#[cfg(feature = "isolated-packed-native-fork-testnet")]
+pub fn embedded_packed_native_runtime() -> Result<
+    std::sync::Arc<
+        noid_recursive::acceptance::history_step::v2::capacity_banked::PackedNativeRuntime,
+    >,
+    String,
+> {
+    let started = std::time::Instant::now();
+    // Pinned Native B127 bank for the isolated fork.
+    const BANK: [u8; 32] = [
+        0x3c, 0x57, 0x8c, 0xab, 0xdf, 0xc3, 0xba, 0xbd, 0xae, 0xc0, 0x92, 0xc5, 0xa1, 0xf9, 0x5c,
+        0xdb, 0x13, 0x55, 0xac, 0x3f, 0x7e, 0x68, 0xf0, 0x72, 0x92, 0x07, 0x55, 0x6a, 0x37, 0xf0,
+        0x14, 0xa9,
+    ];
+    // SAFETY: embed_packed_native authenticates and stages this exact pair.
+    let runtime = unsafe {
+        noid_miner::v21_artifacts::load_embedded_packed_runtime(
+            BANK,
+            PACKED_PARTS,
+            PACKED_RECIPE,
+            PACKED_MATRIX,
+            PACKED_MATRIX_SEAL,
+        )
+    }?;
+    if std::env::var_os("NOID_BENCH_PHASES").is_some() {
+        tracing::info!(
+            metadata_bytes = PACKED_PARTS.len(),
+            source_recipe_bytes = PACKED_RECIPE.len(),
+            compressed_matrix_bytes = PACKED_MATRIX.len(),
+            runtime_ms = started.elapsed().as_secs_f64() * 1000.,
+            "local benchmark packed runtime load",
+        );
+    }
+    Ok(std::sync::Arc::new(runtime))
 }
 
 fn load_embedded_capacity_bank(
@@ -249,7 +286,10 @@ fn load_embedded_capacity_bank(
 }
 
 include!(concat!(env!("OUT_DIR"), "/v21_pack.rs"));
+#[cfg(not(feature = "isolated-packed-native-fork-testnet"))]
 include!(concat!(env!("OUT_DIR"), "/proof_hash_pack.rs"));
+#[cfg(feature = "isolated-packed-native-fork-testnet")]
+include!(concat!(env!("OUT_DIR"), "/packed_native_pack.rs"));
 
 #[cfg(test)]
 mod tests {

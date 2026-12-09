@@ -5,7 +5,7 @@
 //! Each class has an independent matrix load lock.
 
 use crate::embedded_artifacts::ArtifactBytes;
-use noid_ivc_core::field_r1cs::{BuildAuthenticatedFieldR1csSeal, CompactFieldR1cs};
+use noid_ivc_core::field_r1cs::{BuildAuthenticatedFieldR1csSeal, CompactFieldR1cs, FieldR1cs};
 use noid_recursive::{
     acceptance::history_step::v2::{capacity_banked as v2, V2Error},
     HistoryStepMatrixLease,
@@ -81,17 +81,9 @@ impl V21RuntimeMetadata {
             .config()
             .class_position(class)
             .map_err(|e| e.to_string())?;
-        let canonical = decompress_matrix(compressed).map_err(|e| e.to_string())?;
-        let canonical_bytes = canonical.len();
         let shape = self.bank.config().class(class).shape();
         let digest = self.bank.matrix_digest(class);
-        CompactFieldR1cs::open(canonical.into_boxed_slice(), shape, digest)
-            .map_err(|e| e.to_string())?;
-        // SAFETY: the complete semantic scan above authenticated these exact
-        // canonical bytes against the independently pinned bank and class.
-        Ok(unsafe {
-            BuildAuthenticatedFieldR1csSeal::from_release_build(shape, digest, canonical_bytes)
-        })
+        preflight_build_matrix(compressed, shape, digest)
     }
 
     /// Use immutable artifacts already authenticated by the executable build.
@@ -190,6 +182,68 @@ pub fn decode_v21_runtime_metadata_pinned(
         return Err("v2.1 runtime differs from the independently supplied bank pin".into());
     }
     Ok(V21RuntimeMetadata { bank, parts })
+}
+
+pub fn preflight_build_matrix(
+    compressed: &[u8],
+    shape: noid_ivc_core::proof::FieldShape,
+    digest: [u8; 32],
+) -> Result<BuildAuthenticatedFieldR1csSeal, String> {
+    let canonical = decompress_matrix(compressed).map_err(|e| e.to_string())?;
+    let canonical_bytes = canonical.len();
+    CompactFieldR1cs::open(canonical.into_boxed_slice(), shape, digest)
+        .map_err(|e| e.to_string())?;
+    // SAFETY: the complete semantic scan authenticated these exact canonical
+    // bytes against the supplied shape and statement digest.
+    Ok(unsafe {
+        BuildAuthenticatedFieldR1csSeal::from_release_build(shape, digest, canonical_bytes)
+    })
+}
+
+pub fn preflight_build_packed_native_matrix(
+    compressed: &[u8],
+    shape: noid_ivc_core::proof::FieldShape,
+    digest: [u8; 32],
+) -> Result<BuildAuthenticatedFieldR1csSeal, String> {
+    let canonical = decompress_matrix(compressed).map_err(|error| error.to_string())?;
+    FieldR1cs::read_artifact(
+        &mut std::io::Cursor::new(&canonical),
+        shape,
+        digest,
+        canonical.len(),
+    )
+    .map_err(|error| error.to_string())?;
+    // SAFETY: the resident parser authenticated the exact canonical payload
+    // and its structural digest. The build embeds its original compressed bytes.
+    Ok(unsafe {
+        BuildAuthenticatedFieldR1csSeal::from_release_build(shape, digest, canonical.len())
+    })
+}
+
+/// Open the exact compressed artifact paired with its release-build seal.
+///
+/// # Safety
+/// The immutable bytes and seal must be emitted together by preflight.
+#[cfg(feature = "research-packed-native")]
+pub unsafe fn load_embedded_packed_runtime(
+    release_bank: [u8; 32],
+    parts: &[u8],
+    recipe: &[u8],
+    compressed_matrix: &'static [u8],
+    seal: BuildAuthenticatedFieldR1csSeal,
+) -> Result<v2::PackedNativeRuntime, String> {
+    let canonical = decompress_matrix(compressed_matrix).map_err(|error| error.to_string())?;
+    // SAFETY: the caller supplies the exact immutable preflight pair.
+    unsafe {
+        v2::PackedNativeRuntime::load_build_authenticated(
+            release_bank,
+            parts,
+            recipe,
+            canonical,
+            seal,
+        )
+    }
+    .map_err(|error| error.to_string())
 }
 
 struct MatrixSources([Option<CompressedMatrix>; 3]);

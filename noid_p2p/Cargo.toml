@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+isolated-loopback = []
+
 [dependencies]
 noid_chain    = { path = "../noid_chain" }
 noid_tx       = { path = "../noid_tx" }

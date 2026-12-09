@@ -95,6 +95,17 @@ pub fn prepare_candidate_input_with_native_data<const PAGES: usize>(
     batches: &[noid_tx::native_assets::trade::batch::TradeBatch],
     config: V2Config,
 ) -> Result<HistoryStepBlockInput<PAGES>, HistoryStepWitnessError> {
+    let timing = std::env::var_os("NOIDH_CANDIDATE_TIMING").is_some();
+    let mut started = std::time::Instant::now();
+    let lap = |label: &str, started: &mut std::time::Instant| {
+        if timing {
+            eprintln!(
+                "[candidate-input] {label}: {:.2} ms",
+                started.elapsed().as_secs_f64() * 1000.
+            );
+        }
+        *started = std::time::Instant::now();
+    };
     if ancestors.len() > 3 || config.native_financial_config().is_none() && !ancestors.is_empty() {
         return Err(HistoryStepWitnessError::V2ContractShape);
     }
@@ -205,6 +216,7 @@ pub fn prepare_candidate_input_with_native_data<const PAGES: usize>(
     if opening_iter.next().is_some() || contracts.len() != openings.len() {
         return Err(HistoryStepWitnessError::V2ContractShape);
     }
+    lap("header, schedule and body", &mut started);
     let mut components = if config.native_financial_config().is_some() {
         let financial = noid_chain::block::native_assets::financial::FinancialHeaderWindow::new(
             *context.parent_header,
@@ -232,6 +244,7 @@ pub fn prepare_candidate_input_with_native_data<const PAGES: usize>(
             native_openings,
         )?
     };
+    lap("State transition witness", &mut started);
     for contract in &contracts {
         let group = stream
             .groups()
@@ -271,6 +284,7 @@ pub fn prepare_candidate_input_with_native_data<const PAGES: usize>(
         proofs,
         ghost,
     )?;
+    lap("wallet authorizations", &mut started);
     let end = context
         .start_accumulator
         .advance(context.parent_header, &block.header)

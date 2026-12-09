@@ -226,9 +226,27 @@ impl PreparedBlockAttempt {
             let origin =
                 runtime.origin_for_parent(&parent, &parent_tx_epoch_anchor_header, parent_bytes)?;
             let ghost = runtime.authorization_ghost_at(block.header.height)?;
+            #[cfg(feature = "research-packed-native")]
+            let packed = runtime.packed_proof_hash_at(block.header.height);
             let runtime = runtime.finance_at(block.header.height)?;
             let config = runtime.bank().config().class(class);
-            let parent_terminal = if parent.height >= runtime.bank().config().activation_height() {
+            let has_parent_terminal = parent.height >= runtime.bank().config().activation_height();
+            #[cfg(feature = "research-packed-native")]
+            let packed_parent = packed
+                .filter(|_| has_parent_terminal)
+                .map(|backend| {
+                    v21::PackedTerminal::decode(
+                        runtime,
+                        backend.source(),
+                        backend.compression(),
+                        parent_bytes,
+                    )
+                })
+                .transpose()
+                .map_err(|error| error.to_string())?;
+            #[cfg(feature = "research-packed-native")]
+            let has_parent_terminal = has_parent_terminal && packed.is_none();
+            let parent_terminal = if has_parent_terminal {
                 Some(v21::decode_terminal(runtime, parent_bytes).map_err(|e| e.to_string())?)
             } else {
                 None
@@ -239,8 +257,10 @@ impl PreparedBlockAttempt {
             let end_accumulator = start_accumulator
                 .advance(&parent, &block.header)
                 .map_err(|e| format!("v2.1 accumulator transition: {e:?}"))?;
+            let measure = std::env::var_os("NOID_BENCH_PHASES").is_some();
             macro_rules! prepare {
                 ($pages:literal) => {{
+                    let input_started = std::time::Instant::now();
                     let input =
                         noid_block::candidate_history::prepare_candidate_input_with_native_data::<
                             $pages,
@@ -259,18 +279,49 @@ impl PreparedBlockAttempt {
                     if cancelled() {
                         return Ok(None);
                     }
-                    v21::prepare_for_pow(
-                        runtime,
-                        class,
-                        origin.v21()?.origin(),
-                        parent_terminal.as_ref(),
-                        input,
-                    )
-                    .map_err(|e| e.to_string())?
+                    let input_ms = input_started.elapsed().as_secs_f64() * 1000.0;
+                    let assembly_started = std::time::Instant::now();
+                    let prepared = match () {
+                        #[cfg(feature = "research-packed-native")]
+                        () if packed.is_some() => {
+                            let backend = packed.expect("selected packed backend");
+                            let shape = backend
+                                .ancestry_shape()
+                                .map_err(|error| error.to_string())?;
+                            v21::research_prepare_packed_for_pow(
+                                runtime,
+                                &shape,
+                                origin.v21()?.origin(),
+                                packed_parent.as_ref().map(v21::PackedTerminal::predecessor),
+                                input,
+                            )
+                        }
+                        () => v21::prepare_for_pow(
+                            runtime,
+                            class,
+                            origin.v21()?.origin(),
+                            parent_terminal.as_ref(),
+                            input,
+                        ),
+                    }
+                    .map_err(|e| e.to_string())?;
+                    if measure {
+                        tracing::info!(
+                            height = block.header.height,
+                            input_ms,
+                            assembly_ms = assembly_started.elapsed().as_secs_f64() * 1000.0,
+                            native_openings = native_openings.len(),
+                            trade_markets = trade_batches.len(),
+                            "local benchmark witness"
+                        );
+                    }
+                    prepared
                 }};
             }
             let prepared = match config.pages() {
                 63 => prepare!(63),
+                #[cfg(feature = "research-packed-native")]
+                127 if packed.is_some() => prepare!(127),
                 206 => prepare!(206),
                 _ => {
                     return Err("v2.1 bank uses an unsupported producer page specialization".into())
@@ -279,24 +330,55 @@ impl PreparedBlockAttempt {
             if cancelled() {
                 return Ok(None);
             }
+            let seal_started = std::time::Instant::now();
             let built = prepared.seal_nonce(runtime, 0).map_err(|e| e.to_string())?;
-            let uncancelled = std::sync::atomic::AtomicBool::new(false);
-            let terminal =
-                match v21::prove_built(runtime, &built, cancellation.unwrap_or(&uncancelled)) {
-                    Ok(terminal) => terminal,
-                    Err(noid_recursive::acceptance::history_step::v2::V2Error::Cancelled) => {
-                        return Ok(None)
+            let seal_ms = seal_started.elapsed().as_secs_f64() * 1000.0;
+            let prove_started = std::time::Instant::now();
+            let terminal_bytes = match () {
+                #[cfg(feature = "research-packed-native")]
+                () if packed.is_some() => {
+                    let backend = packed.expect("selected packed backend");
+                    v21::PackedTerminal::prove_built(
+                        runtime,
+                        backend.source(),
+                        backend.compression(),
+                        built,
+                    )
+                    .and_then(|terminal| {
+                        terminal.encode(runtime, backend.source(), backend.compression())
+                    })
+                    .map_err(|error| error.to_string())?
+                }
+                () => {
+                    let uncancelled = std::sync::atomic::AtomicBool::new(false);
+                    let terminal = match v21::prove_built(
+                        runtime,
+                        &built,
+                        cancellation.unwrap_or(&uncancelled),
+                    ) {
+                        Ok(terminal) => terminal,
+                        Err(noid_recursive::acceptance::history_step::v2::V2Error::Cancelled) => {
+                            return Ok(None);
+                        }
+                        Err(error) => return Err(error.to_string()),
+                    };
+                    if terminal.class() != class {
+                        return Err("v2.1 proof class drifted from the selected template".into());
                     }
-                    Err(error) => return Err(error.to_string()),
-                };
+                    v21::encode_terminal(runtime, &terminal).map_err(|error| error.to_string())?
+                }
+            };
+            if measure {
+                tracing::info!(
+                    height = block.header.height,
+                    seal_ms,
+                    prove_ms = prove_started.elapsed().as_secs_f64() * 1000.0,
+                    "local benchmark proof"
+                );
+            }
             if cancelled() {
                 return Ok(None);
             }
-            if terminal.class() != class {
-                return Err("v2.1 proof class drifted from the selected template".into());
-            }
-            let terminal_bytes =
-                v21::encode_terminal(runtime, &terminal).map_err(|e| e.to_string())?;
             let retained_bytes = payload_weight
                 .checked_add(terminal_bytes.len())
                 .ok_or("prepared v2.1 retained-byte weight overflow")?;

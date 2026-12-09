@@ -162,16 +162,20 @@ fn main() {
         "GENERATED_V21_PACK",
         None,
     );
-    let proof_hash_activation = noid_chain::consensus::params::PROOF_HASH_ACTIVATION_HEIGHT;
-    embed_capacity_pack(
-        &out_directory,
-        release && proof_hash_activation.is_some(),
-        PROOF_HASH_PACK_ENV,
-        PROOF_HASH_BANK_ENV,
-        "proof_hash",
-        "GENERATED_PROOF_HASH_PACK",
-        proof_hash_activation,
-    );
+    if cfg!(feature = "isolated-packed-native-fork-testnet") {
+        embed_packed_native(&out_directory);
+    } else {
+        let proof_hash_activation = noid_chain::consensus::params::PROOF_HASH_ACTIVATION_HEIGHT;
+        embed_capacity_pack(
+            &out_directory,
+            release && proof_hash_activation.is_some(),
+            PROOF_HASH_PACK_ENV,
+            PROOF_HASH_BANK_ENV,
+            "proof_hash",
+            "GENERATED_PROOF_HASH_PACK",
+            proof_hash_activation,
+        );
+    }
     embed_v2_pack(
         &out_directory,
         AUTHORIZATION_PACK_ENV,
@@ -182,6 +186,57 @@ fn main() {
         false,
     );
     embed_unified_retirement(&out_directory);
+}
+
+fn embed_packed_native(out: &Path) {
+    const PREFIX_ENV: &str = "NOID_PACKED_NATIVE_ARTIFACT_PREFIX";
+    println!("cargo:rerun-if-env-changed={PREFIX_ENV}");
+    let prefix =
+        PathBuf::from(env::var_os(PREFIX_ENV).expect("local packed Native artifact prefix"));
+    let mut declarations = String::new();
+    let mut digest = None;
+    for (extension, limit, symbol) in [
+        ("parts", 40 * 1024 * 1024, "PACKED_PARTS"),
+        ("recipe", 46 * 1024 * 1024, "PACKED_RECIPE"),
+        ("field-r1cs.zst", 1024 * 1024 * 1024, "PACKED_MATRIX"),
+    ] {
+        let path = prefix.with_extension(extension);
+        println!("cargo:rerun-if-changed={}", path.display());
+        let bytes = read_bounded(&path, limit);
+        if extension == "recipe" {
+            assert!(bytes.starts_with(b"O1V5SC01"));
+            digest = Some(
+                bytes
+                    .get(8..40)
+                    .expect("packed Native matrix digest")
+                    .try_into()
+                    .unwrap(),
+            );
+        }
+        if extension == "field-r1cs.zst" {
+            let shape = noid_ivc_core::proof::FieldShape {
+                m: 25,
+                k_log: 25,
+                k_skip: noid_ivc_core::zerocheck::K_SKIP,
+                const_pin: Some(0),
+            };
+            let seal = noid_miner::v21_artifacts::preflight_build_packed_native_matrix(
+                &bytes,
+                shape,
+                digest.expect("packed Native source recipe"),
+            )
+            .expect("packed Native matrix authentication before embedding");
+            declarations.push_str(&format!(
+                "const PACKED_MATRIX_SEAL: noid_ivc_core::field_r1cs::BuildAuthenticatedFieldR1csSeal = unsafe {{ noid_ivc_core::field_r1cs::BuildAuthenticatedFieldR1csSeal::from_release_build(noid_ivc_core::proof::FieldShape {{ m: {}, k_log: {}, k_skip: {}, const_pin: Some(0) }}, {}, {}) }};\n",
+                shape.m, shape.k_log, shape.k_skip, render_digest(seal.statement_digest()), seal.canonical_bytes(),
+            ));
+        }
+        write_if_changed(&out.join(extension), &bytes);
+        declarations.push_str(&format!(
+            "static {symbol}: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{extension}\"));\n",
+        ));
+    }
+    write_if_changed(&out.join("packed_native_pack.rs"), declarations.as_bytes());
 }
 
 fn embed_capacity_pack(

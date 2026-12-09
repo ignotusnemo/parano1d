@@ -3559,6 +3559,11 @@ impl P2PNetwork {
         data_dir: std::path::PathBuf,
         background_capacity: BackgroundCapacity,
     ) -> anyhow::Result<(Self, tokio::task::JoinHandle<anyhow::Result<()>>)> {
+        if cfg!(feature = "isolated-loopback")
+            && (!is_loopback_address(&listen_addr) || !public_addresses.is_empty())
+        {
+            anyhow::bail!("isolated P2P requires a loopback listener without public addresses");
+        }
         // Load before spawning so an absent, corrupt, symlinked, or publicly
         // readable private identity fails node startup instead of silently
         // leaving RPC alive with a dead P2P task.
@@ -3727,6 +3732,15 @@ impl P2PNetwork {
             .send(NetworkCommand::PeerCount { reply: tx })
             .await;
         rx.await.unwrap_or(0)
+    }
+}
+
+fn is_loopback_address(address: &Multiaddr) -> bool {
+    use libp2p::multiaddr::Protocol;
+    match address.iter().next() {
+        Some(Protocol::Ip4(ip)) => ip.is_loopback(),
+        Some(Protocol::Ip6(ip)) => ip.is_loopback(),
+        _ => false,
     }
 }
 
@@ -5881,6 +5895,9 @@ async fn handle_network_command(
             report_gossip_validation(swarm, &message_id, &propagation_source, acceptance);
         }
         NetworkCommand::Dial { addr } => {
+            if cfg!(feature = "isolated-loopback") && !is_loopback_address(&addr) {
+                return;
+            }
             tracing::debug!(address = %addr, "registered automatic bootstrap candidate");
             for peer in automatic_peers.register_bootstrap(addr) {
                 // A seed reconnected from an older peers.json before system

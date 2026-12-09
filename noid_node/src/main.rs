@@ -1077,16 +1077,23 @@ fn embedded_history_step_runtime(
         embedded_matrix_mib = pack.embedded_bytes_total() / (1024 * 1024),
         "preflight-authenticated HistoryStep runtime images loaded from the executable"
     );
-    let mut runtime = noid_miner::HistoryProtocolRuntime::new(
+    let runtime = noid_miner::HistoryProtocolRuntime::new(
         Some(Arc::new(runtime)),
         embedded_history_step_pack::embedded_v2_runtime()?,
         data_dir.join("fork-origins"),
     )?
-    .with_finance_runtime(embedded_history_step_pack::embedded_finance_runtime()?)?
-    .with_proof_hash_runtime(embedded_history_step_pack::embedded_proof_hash_runtime()?)?
-    .with_authorization_runtime(embedded_history_step_pack::embedded_authorization_runtime()?)?
-    .with_legacy_matrix_cache_available(pack.has_legacy_matrices())
-    .with_large_v2_mining(large_v2_mining);
+    .with_finance_runtime(embedded_history_step_pack::embedded_finance_runtime()?)?;
+    #[cfg(not(feature = "isolated-packed-native-fork-testnet"))]
+    let runtime = runtime
+        .with_proof_hash_runtime(embedded_history_step_pack::embedded_proof_hash_runtime()?)?;
+    #[cfg(feature = "isolated-packed-native-fork-testnet")]
+    let runtime = runtime.with_packed_proof_hash_runtime(
+        embedded_history_step_pack::embedded_packed_native_runtime()?,
+    )?;
+    let mut runtime = runtime
+        .with_authorization_runtime(embedded_history_step_pack::embedded_authorization_runtime()?)?
+        .with_legacy_matrix_cache_available(pack.has_legacy_matrices())
+        .with_large_v2_mining(large_v2_mining);
     if let Some(keys) = retirement_keys {
         runtime = runtime.with_retirement_keys(keys)?;
     }

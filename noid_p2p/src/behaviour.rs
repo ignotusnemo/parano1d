@@ -106,7 +106,7 @@ pub struct NodeBehaviour {
     ///
     /// Silent on the public internet (UDP broadcast is LAN-scoped).
     /// Discovered peers are immediately dialled.
-    pub mdns: mdns::tokio::Behaviour,
+    pub mdns: libp2p::swarm::behaviour::toggle::Toggle<mdns::tokio::Behaviour>,
 
     /// Peer identification — required for Kademlia routing table population.
     ///
@@ -471,14 +471,19 @@ impl NodeBehaviour {
         // are immediately dialled. Completely harmless on the public internet
         // (broadcast is LAN-scoped; no external packets are sent).
         // This makes local clusters and dev setups zero-config.
-        let mdns = mdns::tokio::Behaviour::new(
-            mdns::Config {
-                // Re-query every 60s so long-lived LANs stay connected.
-                query_interval: Duration::from_secs(60),
-                ..Default::default()
-            },
-            key.public().to_peer_id(),
-        )?;
+        let mdns = if cfg!(feature = "isolated-loopback") {
+            None
+        } else {
+            Some(mdns::tokio::Behaviour::new(
+                mdns::Config {
+                    // Re-query every 60s so long-lived LANs stay connected.
+                    query_interval: Duration::from_secs(60),
+                    ..Default::default()
+                },
+                key.public().to_peer_id(),
+            )?)
+        }
+        .into();
 
         // ----------------------------------------------------------------
         // Identify
