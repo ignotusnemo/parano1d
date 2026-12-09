@@ -73,36 +73,30 @@ impl Layer {
         columns: &[F256; STATE_SIZE],
         states: &[[F128; STATE_SIZE]],
     ) -> [F256; WALK_DEGREE + 1] {
+        let full = is_full_round(round);
+        let constants: [F128; STATE_SIZE] =
+            std::array::from_fn(|lane| flat_round_constant(lane, round));
         debug_assert_eq!(eq.len(), self.edges.len());
-        let relation = self
+        let lanes = self
             .edges
             .par_chunks(CONSTANT_PAIR_CHUNK)
-            .enumerate()
-            .map(|(chunk, edges)| {
-                let mut result = [F256::ZERO; WALK_DEGREE];
-                for (offset, &[a, b]) in edges.iter().enumerate() {
-                    let a = states[a as usize];
-                    let b = states[b as usize];
-                    let weight = eq[chunk * CONSTANT_PAIR_CHUNK + offset];
-                    let delta = std::array::from_fn(|lane| a[lane] + b[lane]);
-                    let value =
-                        weighted_base_relation_coefficients(round, weight, columns, &a, &delta);
-                    for i in 0..WALK_DEGREE {
-                        result[i] += value[i];
-                    }
+            .zip(eq.par_chunks(CONSTANT_PAIR_CHUNK))
+            .map(|(edges, weights)| {
+                let mut accumulator = ZERO_BASE_LANES;
+                for (&[a, b], &weight) in edges.iter().zip(weights) {
+                    add_base_edge(
+                        full,
+                        &constants,
+                        weight,
+                        &states[a as usize],
+                        &states[b as usize],
+                        &mut accumulator,
+                    );
                 }
-                result
+                reduce_base_lanes(accumulator)
             })
-            .reduce(
-                || [F256::ZERO; WALK_DEGREE],
-                |mut a, b| {
-                    for i in 0..WALK_DEGREE {
-                        a[i] += b[i];
-                    }
-                    a
-                },
-            );
-        convolve_equality_factor(relation, F256::ONE + point)
+            .reduce(|| ZERO_LANE_SUMS, add_lane_sums);
+        finish_lane_contribution(lanes, columns, point)
     }
 
     pub fn wide_contribution(
@@ -113,36 +107,61 @@ impl Layer {
         columns: &[F256; STATE_SIZE],
         states: &[[F256; STATE_SIZE]],
     ) -> [F256; WALK_DEGREE + 1] {
-        debug_assert_eq!(eq.len(), self.edges.len());
-        let relation = self
-            .edges
-            .par_chunks(CONSTANT_PAIR_CHUNK)
-            .enumerate()
-            .map(|(chunk, edges)| {
-                let mut result = [F256::ZERO; WALK_DEGREE];
-                for (offset, &[a, b]) in edges.iter().enumerate() {
-                    let a = states[a as usize];
-                    let b = states[b as usize];
-                    let weight = eq[chunk * CONSTANT_PAIR_CHUNK + offset];
-                    let delta = std::array::from_fn(|lane| a[lane] + b[lane]);
-                    let value =
-                        weighted_wide_relation_coefficients(round, weight, columns, &a, &delta);
-                    for i in 0..WALK_DEGREE {
-                        result[i] += value[i];
+        let full = is_full_round(round);
+        let constants: [F256; STATE_SIZE] =
+            std::array::from_fn(|lane| F256::from_base(flat_round_constant(lane, round)));
+        let lanes = self.accumulate_lanes(eq, states, |lane, weight, lo, hi, sums| {
+            if full || lane == 0 {
+                let base = lo + constants[lane];
+                if lo == hi {
+                    sums[0] += weight * sbox7(base);
+                } else {
+                    let coefficients = weighted_sbox7_affine_coeffs(weight, base, lo + hi);
+                    for (sum, coefficient) in sums.iter_mut().zip(coefficients) {
+                        *sum += coefficient;
                     }
                 }
-                result
+            } else {
+                let [base, delta] = mul_f256_pair(weight, lo, weight, lo + hi);
+                sums[0] += base;
+                sums[1] += delta;
+            }
+        });
+        finish_lane_contribution(lanes, columns, point)
+    }
+
+    fn accumulate_lanes<T: Copy + Sync>(
+        &self,
+        eq: &[F256],
+        states: &[[T; STATE_SIZE]],
+        mutating_lane: impl Fn(usize, F256, T, T, &mut [F256; WALK_DEGREE]) + Sync,
+    ) -> [[F256; WALK_DEGREE]; STATE_SIZE] {
+        debug_assert_eq!(eq.len(), self.edges.len());
+        self.edges
+            .par_chunks(CONSTANT_PAIR_CHUNK)
+            .zip(eq.par_chunks(CONSTANT_PAIR_CHUNK))
+            .map(|(edges, weights)| {
+                let mut sums = [[F256::ZERO; WALK_DEGREE]; STATE_SIZE];
+                for (&[a, b], &weight) in edges.iter().zip(weights) {
+                    let a = states[a as usize];
+                    let b = states[b as usize];
+                    for lane in 0..STATE_SIZE {
+                        mutating_lane(lane, weight, a[lane], b[lane], &mut sums[lane]);
+                    }
+                }
+                sums
             })
             .reduce(
-                || [F256::ZERO; WALK_DEGREE],
+                || [[F256::ZERO; WALK_DEGREE]; STATE_SIZE],
                 |mut a, b| {
-                    for i in 0..WALK_DEGREE {
-                        a[i] += b[i];
+                    for (lane, partial) in a.iter_mut().zip(b) {
+                        for (a, b) in lane.iter_mut().zip(partial) {
+                            *a += b;
+                        }
                     }
                     a
                 },
-            );
-        convolve_equality_factor(relation, F256::ONE + point)
+            )
     }
 
     pub fn fold_base(

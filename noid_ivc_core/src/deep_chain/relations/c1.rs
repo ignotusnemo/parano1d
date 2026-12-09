@@ -335,6 +335,95 @@ impl CompiledRelation {
     }
 }
 
+fn prove_linear_column_relation<C: Challenger>(
+    mut claim: F256,
+    eq_point: &[F256],
+    terms: &[C1RelationTerm],
+    references: &[ColRef],
+    base_tables: &[Vec<F128>],
+    channel: &mut C,
+) -> (C1ColumnRelationProof, Vec<F256>, Vec<F256>) {
+    use crate::matrix_claim::c1::pair_products;
+
+    let mut coefficients = vec![F256::ZERO; references.len()];
+    let mut constant = F256::ZERO;
+    for term in terms {
+        if let [factor] = term.factors.as_slice() {
+            let index = references
+                .iter()
+                .position(|reference| reference == factor)
+                .expect("distinct C1 relation reference");
+            coefficients[index] += term.coeff;
+        } else {
+            debug_assert!(term.factors.is_empty());
+            constant += term.coeff;
+        }
+    }
+    // A linear combination commutes with multilinear evaluation. Only the
+    // combined column participates in the rounds. The proof still binds each
+    // opening separately at the final point.
+    let mut combination: Vec<_> = (0..(1 << eq_point.len()))
+        .into_par_iter()
+        .map(|row| {
+            base_tables
+                .iter()
+                .zip(&coefficients)
+                .fold(constant, |sum, (column, &weight)| {
+                    sum + weight.scale_base(column[row])
+                })
+        })
+        .collect();
+    let mut equality = build_eq_table(eq_point);
+    let (mut value_scratch, mut equality_scratch) = (Vec::new(), Vec::new());
+    let mut rounds = Vec::with_capacity(eq_point.len());
+    let mut point = Vec::with_capacity(eq_point.len());
+    for _ in eq_point {
+        let [constant, quadratic] = equality
+            .par_chunks(4096)
+            .zip(combination.par_chunks(4096))
+            .map(|(weights, values)| pair_products(weights, values))
+            .reduce(|| [F256::ZERO; 2], |[a, b], [c, d]| [a + c, b + d]);
+        let mut wire = [F256::ZERO; RELATION_DEGREE];
+        wire[0] = constant;
+        wire[1] = quadratic;
+        channel.observe_f256_slice(&wire);
+        let challenge = channel.sample_f256();
+        claim = (quadratic * challenge + claim + quadratic) * challenge + constant;
+        point.push(challenge);
+        rounds.push(wire);
+        rayon::join(
+            || fold_table(&mut equality, &mut equality_scratch, challenge),
+            || fold_table(&mut combination, &mut value_scratch, challenge),
+        );
+    }
+    debug_assert_eq!(claim, combination[0] * equality[0]);
+    let weights = build_eq_table(&point);
+    let final_values: Vec<_> = references
+        .iter()
+        .zip(base_tables)
+        .filter(|(reference, _)| !matches!(reference, ColRef::Fixed(_)))
+        .collect::<Vec<_>>()
+        .into_par_iter()
+        .map(|(_, table)| {
+            table
+                .iter()
+                .zip(&weights)
+                .fold(F256::ZERO, |sum, (&value, &weight)| {
+                    sum + weight.scale_base(value)
+                })
+        })
+        .collect();
+    channel.observe_f256_slice(&final_values);
+    (
+        C1ColumnRelationProof {
+            rounds,
+            final_values: final_values.clone(),
+        },
+        point,
+        final_values,
+    )
+}
+
 /// Prove one extension-field column relation over base-field columns.
 pub fn prove_column_relation<C: Challenger>(
     target: F256,
@@ -342,6 +431,24 @@ pub fn prove_column_relation<C: Challenger>(
     terms: &[C1RelationTerm],
     columns: &RelationColumns<'_>,
     channel: &mut C,
+) -> (C1ColumnRelationProof, Vec<F256>, Vec<F256>) {
+    prove_column_relation_inner(
+        target,
+        eq_point,
+        terms,
+        columns,
+        channel,
+        cfg!(feature = "research-linear-region"),
+    )
+}
+
+fn prove_column_relation_inner<C: Challenger>(
+    target: F256,
+    eq_point: &[F256],
+    terms: &[C1RelationTerm],
+    columns: &RelationColumns<'_>,
+    channel: &mut C,
+    use_linear: bool,
 ) -> (C1ColumnRelationProof, Vec<F256>, Vec<F256>) {
     let timing_started = std::time::Instant::now();
     let w_log = eq_point.len();
@@ -354,6 +461,25 @@ pub fn prove_column_relation<C: Challenger>(
         .par_iter()
         .map(|&reference| columns.resolve(reference, width))
         .collect::<Vec<_>>();
+    if use_linear && terms.iter().all(|term| term.factors.len() <= 1) {
+        let result = prove_linear_column_relation(
+            target,
+            eq_point,
+            terms,
+            &references,
+            &base_tables,
+            channel,
+        );
+        if std::env::var_os("NOIDH_C1_RELATION_TIMING").is_some() {
+            eprintln!(
+                "[c1-linear-relation] w_log={w_log} terms={} references={} elapsed_ms={:.1}",
+                terms.len(),
+                references.len(),
+                timing_started.elapsed().as_secs_f64() * 1e3,
+            );
+        }
+        return result;
+    }
     let indexed_terms = terms
         .iter()
         .map(|term| {
@@ -903,6 +1029,89 @@ mod tests {
             .fold(F256::ZERO, |sum, (weight, &value)| {
                 sum + weight.scale_base(value)
             })
+    }
+
+    #[test]
+    fn linear_column_batch_preserves_proof_and_following_challenge() {
+        let benchmark = std::env::var_os("NOIDH_BENCH_LINEAR_RELATION").is_some();
+        let logs: &[usize] = if benchmark { &[18] } else { &[0, 7] };
+        let mut rng = Rng(0xC1_A524_0CA1);
+        for &w_log in logs {
+            let width = 1 << w_log;
+            let data: Vec<Vec<_>> = (0..8)
+                .map(|_| (0..width).map(|_| rng.f128()).collect())
+                .collect();
+            let committed = data[..4].iter().map(Vec::as_slice).collect::<Vec<_>>();
+            let internal = data[4..].iter().map(Vec::as_slice).collect::<Vec<_>>();
+            let fixed = [FixedPattern::new(0, vec![rng.f128()])];
+            let columns = RelationColumns {
+                committed: &committed,
+                internal: &internal,
+                fixed: &fixed,
+            };
+            let references = (0..4)
+                .flat_map(|lane| [ColRef::Committed(lane), ColRef::Internal(lane)])
+                .chain([
+                    ColRef::CommittedShift(1),
+                    ColRef::Fixed(0),
+                    ColRef::Committed(0),
+                ]);
+            let constant = rng.f256();
+            let mut terms = vec![C1RelationTerm {
+                coeff: constant,
+                factors: Vec::new(),
+            }];
+            let equality = (0..w_log).map(|_| rng.f256()).collect::<Vec<_>>();
+            let mut target = constant;
+            for reference in references {
+                let coefficient = rng.f256();
+                target += coefficient * mle(&columns.resolve(reference, width), &equality);
+                terms.push(C1RelationTerm {
+                    coeff: coefficient,
+                    factors: vec![reference],
+                });
+            }
+            for order in [[false, true], [true, false]] {
+                let prove = |use_linear| {
+                    let mut channel = FsLaneChallenger::new_c1(b"batched C1 linear columns");
+                    let start = std::time::Instant::now();
+                    let result = prove_column_relation_inner(
+                        target,
+                        &equality,
+                        &terms,
+                        &columns,
+                        &mut channel,
+                        use_linear,
+                    );
+                    if benchmark {
+                        println!(
+                            "w_log={w_log} linear_batch={use_linear} milliseconds={:.3}",
+                            start.elapsed().as_secs_f64() * 1e3,
+                        );
+                    }
+                    (result, channel.sample_f256())
+                };
+                let first = prove(order[0]);
+                let second = prove(order[1]);
+                assert_eq!(first, second);
+                let mut verifier = FsLaneChallenger::new_c1(b"batched C1 linear columns");
+                let ((proof, point, _), next) = &first;
+                assert_eq!(
+                    verify_column_relation(
+                        w_log,
+                        target,
+                        &equality,
+                        &terms,
+                        &fixed,
+                        proof,
+                        &mut verifier
+                    )
+                    .unwrap(),
+                    *point,
+                );
+                assert_eq!(verifier.sample_f256(), *next);
+            }
+        }
     }
 
     #[test]

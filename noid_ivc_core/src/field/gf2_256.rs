@@ -68,6 +68,12 @@ impl F256 {
     /// three-product extension multiplication.
     #[inline(always)]
     pub fn scale_base(self, scalar: F128) -> Self {
+        #[cfg(all(feature = "research-typed-state", target_arch = "x86_64"))]
+        if noid_core::cpu::avx2_vpclmul_available() {
+            // Both extension coordinates use the same embedded-field scalar.
+            // SAFETY: the runtime gate requires both target features.
+            return unsafe { scale_f256_avx2(self, scalar) };
+        }
         Self {
             lo: self.lo * scalar,
             hi: self.hi * scalar,
@@ -199,6 +205,21 @@ impl AddAssign for F256 {
     fn add_assign(&mut self, rhs: Self) {
         *self = *self + rhs;
     }
+}
+
+#[cfg(all(feature = "research-typed-state", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,vpclmulqdq")]
+unsafe fn scale_f256_avx2(value: F256, scalar: F128) -> F256 {
+    use noid_core::packed::{PackedBlock128, clmul_avx2::packed_mul_flat_avx2};
+    let packed = PackedBlock128::from_array(
+        [value.lo, value.hi].map(|v| Block128(v.lo as u128 | ((v.hi as u128) << 64))),
+    );
+    let scalar = Block128(scalar.lo as u128 | ((scalar.hi as u128) << 64));
+    let product = unsafe { packed_mul_flat_avx2(packed, PackedBlock128::from_array([scalar; 2])) };
+    let [lo, hi] = product
+        .to_array()
+        .map(|v| F128::new(v.0 as u64, (v.0 >> 64) as u64));
+    F256::new(lo, hi)
 }
 
 impl Mul for F256 {

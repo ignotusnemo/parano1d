@@ -17,7 +17,11 @@ use crate::zerocheck::field_c1::{build_eq_table, lagrange_weights};
 use noid_poseidon2b::native::poseidon2b_hash_byte_slices;
 use rayon::prelude::*;
 
+mod product_coefficients;
+pub(crate) use product_coefficients::{coefficients as pair_products, dot_product};
+
 const C1_MATRIX_CLAIM_REQUEST_DOMAIN: &[u8] = b"NOID/IVC/MATRIX-CLAIM-REQUEST/C1/V1";
+const PRODUCT_COEFFICIENT_CHUNK: usize = 2048;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct C1MatrixAccClaim {
@@ -299,7 +303,7 @@ fn absorb_fold_header<Ch: Challenger>(
     channel.observe_f256(gate);
 }
 
-fn fold_table_pairs_reusing(
+pub(crate) fn fold_table_pairs_reusing(
     mut table: Vec<F256>,
     mut spare: Vec<F256>,
     challenge: F256,
@@ -344,20 +348,14 @@ fn round_coefficients_two_products(
     w2: &[F256],
     g2: &[F256],
 ) -> [F256; 2] {
-    let half = w1.len() / 2;
-    (0..half)
-        .into_par_iter()
-        .map(|index| {
-            let mut output = [F256::ZERO; 2];
-            for (weights, values) in [(w1, g1), (w2, g2)] {
-                let weight_low = weights[2 * index];
-                let weight_high = weights[2 * index + 1];
-                let value_low = values[2 * index];
-                let value_high = values[2 * index + 1];
-                output[0] += weight_low * value_low;
-                output[1] += (weight_low + weight_high) * (value_low + value_high);
-            }
-            output
+    w1.par_chunks(PRODUCT_COEFFICIENT_CHUNK)
+        .zip(g1.par_chunks(PRODUCT_COEFFICIENT_CHUNK))
+        .zip(w2.par_chunks(PRODUCT_COEFFICIENT_CHUNK))
+        .zip(g2.par_chunks(PRODUCT_COEFFICIENT_CHUNK))
+        .map(|(((w1, g1), w2), g2)| {
+            let a = pair_products(w1, g1);
+            let b = pair_products(w2, g2);
+            [a[0] + b[0], a[1] + b[1]]
         })
         .reduce(
             || [F256::ZERO; 2],
@@ -434,19 +432,13 @@ fn final_stacked_round_coefficients(
 }
 
 fn round_coefficients_one_product(weights: &[F256], values: &[F256]) -> [F256; 2] {
-    let half = weights.len() / 2;
-    (0..half)
-        .into_par_iter()
-        .map(|index| {
-            let weight_low = weights[2 * index];
-            let weight_high = weights[2 * index + 1];
-            let value_low = values[2 * index];
-            let value_high = values[2 * index + 1];
-            [
-                weight_low * value_low,
-                (weight_low + weight_high) * (value_low + value_high),
-            ]
-        })
+    if weights.len() <= PRODUCT_COEFFICIENT_CHUNK {
+        return pair_products(weights, values);
+    }
+    weights
+        .par_chunks(PRODUCT_COEFFICIENT_CHUNK)
+        .zip(values.par_chunks(PRODUCT_COEFFICIENT_CHUNK))
+        .map(|(weights, values)| pair_products(weights, values))
         .reduce(
             || [F256::ZERO; 2],
             |left, right| [left[0] + right[0], left[1] + right[1]],
@@ -476,8 +468,8 @@ fn mix_and_round_coefficients_one_product(
         )
 }
 
-#[cfg(test)]
-fn run_phase<Ch: Challenger>(
+#[cfg(any(test, feature = "research-typed-state"))]
+pub(crate) fn run_phase<Ch: Challenger>(
     mut claim: F256,
     mut w1: Vec<F256>,
     mut g1: Vec<F256>,
@@ -576,7 +568,7 @@ fn run_phase_stacked<Ch: Challenger>(
     )
 }
 
-fn run_phase_one_product<Ch: Challenger>(
+pub(crate) fn run_phase_one_product<Ch: Challenger>(
     mut claim: F256,
     mut weights: Vec<F256>,
     mut values: Vec<F256>,

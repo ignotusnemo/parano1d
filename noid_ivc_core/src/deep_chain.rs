@@ -632,8 +632,8 @@ fn accumulate_pair_round_coeffs(
 /// ragged specialization use exactly the same polynomial expansion.
 #[inline]
 fn sbox7_affine_coeffs(a: F128, b: F128) -> [F128; WALK_DEGREE] {
-    let [a2, b2] = mul_pair(a, a, b, b);
-    let [a4, b4] = mul_pair(a2, a2, b2, b2);
+    let [a2, b2] = square_pair(a, b);
+    let [a4, b4] = square_pair(a2, b2);
     let [a4a2, b4b2] = mul_pair(a4, a2, b4, b2);
     let [a4b2, b4a2] = mul_pair(a4, b2, b4, a2);
     let [c0, c1] = mul_pair(a4a2, a, a4a2, b);
@@ -641,6 +641,37 @@ fn sbox7_affine_coeffs(a: F128, b: F128) -> [F128; WALK_DEGREE] {
     let [c4, c5] = mul_pair(b4a2, a, b4a2, b);
     let [c6, c7] = mul_pair(b4b2, a, b4b2, b);
     [c0, c1, c2, c3, c4, c5, c6, c7]
+}
+
+#[inline]
+fn square_pair(a: F128, b: F128) -> [F128; 2] {
+    #[cfg(target_arch = "x86_64")]
+    if noid_core::cpu::avx2_vpclmul_available() {
+        // SAFETY: the CPU check covers both features used by the kernel.
+        return unsafe { square_pair_avx2(a, b) };
+    }
+    [a, b].map(|value| {
+        let flat = (value.lo as u128) | ((value.hi as u128) << 64);
+        let square = noid_core::hardware::square_flat_u128(flat);
+        F128::new(square as u64, (square >> 64) as u64)
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,vpclmulqdq")]
+unsafe fn square_pair_avx2(a: F128, b: F128) -> [F128; 2] {
+    use core::arch::x86_64::{_mm256_loadu_si256, _mm256_storeu_si256};
+    use noid_core::packed::clmul_avx2::square_gcm_clmul_x2;
+    let input = [a, b];
+    let mut output = [F128::ZERO; 2];
+    // SAFETY: both arrays are initialized 32-byte buffers. The kernel uses
+    // unaligned loads and stores in the same coefficient order.
+    unsafe {
+        let input = _mm256_loadu_si256(input.as_ptr().cast());
+        let square = square_gcm_clmul_x2(input);
+        _mm256_storeu_si256(output.as_mut_ptr().cast(), square);
+    }
+    output
 }
 
 /// Single-claim-group specialization of [`accumulate_pair_round_coeffs`].

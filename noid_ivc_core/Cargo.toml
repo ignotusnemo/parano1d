@@ -9,6 +9,8 @@ description = "Paranoid recursive proof core over GF(2)."
 [features]
 # Count hash invocations via global relaxed atomics. Off by default.
 hash-count = []
+research-typed-state = []
+research-linear-region = []
 # Compile the insecure `RandomChallenger` into a non-test build. Never enable
 # it for builds that produce real proofs.
 unsound-challenger = []

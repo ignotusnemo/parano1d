@@ -123,6 +123,7 @@ const PENDING_CONSTRAINT_ROW: u8 = 2;
 const ELIGIBLE_LINEAR_ROW: u8 = 4;
 const CONSTRAINED_ZERO: u8 = 8;
 const CONSTRAINED_ONE: u8 = 16;
+const CANONICAL_ZERO: u8 = 32;
 
 static NEXT_BUILDER_BRAND: AtomicU64 = AtomicU64::new(1);
 
@@ -197,6 +198,21 @@ impl LinExpr {
         Self {
             terms,
             constant: self.constant + other.constant,
+        }
+    }
+
+    /// Append ordered terms in place. Overlapping supports need canonical merging.
+    pub fn add_assign(&mut self, other: &Self) {
+        let overlaps = self
+            .terms
+            .last()
+            .zip(other.terms.first())
+            .is_some_and(|(last, first)| last.0 >= first.0);
+        if overlaps {
+            *self = self.add(other);
+        } else {
+            self.terms.extend_from_slice(&other.terms);
+            self.constant += other.constant;
         }
     }
 
@@ -351,6 +367,9 @@ pub struct FieldR1csBuilder {
     /// builds by I1, enforced by the fixity gates) without materializing a
     /// second matrix copy. Finish with [`Self::build_witness_only`].
     record_rows: bool,
+    zero_padding_ranges: Vec<(u32, u32)>,
+    #[cfg(feature = "research-typed-state")]
+    extension_product_rows: Vec<[u32; 3]>,
     /// Identity and exact per-wire pending flags for the small set of free
     /// inputs deliberately left open by a staged relation. One byte per wire
     /// makes release-mode dependency checks a direct indexed load and also
@@ -378,8 +397,18 @@ pub struct FieldR1csBuilder {
     boolean_pin_stats: BooleanPinObservation,
 }
 
+/// Slot metadata for an evaluated, self-contained run of zero witness cells.
+#[cfg(feature = "research-typed-state")]
+pub struct ZeroWitnessRun {
+    slots: Vec<u8>,
+    constrained_bits: usize,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ProductAliasObservation {
+    pub extension_products: usize,
+    pub extension_squares: usize,
+    pub extension_materializations: usize,
     pub identity_reuses: usize,
     pub constant_reuses: usize,
     pub constant_rows: usize,
@@ -474,8 +503,16 @@ impl SymbolicProductObserver {
 #[derive(PartialEq, Eq, Hash)]
 struct TowerBitKey {
     width: usize,
-    constant: u128,
-    terms: Vec<(u32, u128)>,
+    operand: TowerBitOperand,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum TowerBitOperand {
+    Wire(u32),
+    Affine {
+        constant: u128,
+        terms: Vec<(u32, u128)>,
+    },
 }
 
 struct DeferredConstraintPatch {
@@ -506,6 +543,9 @@ impl FieldR1csBuilder {
             value_map: std::collections::HashMap::new(),
             publics: Vec::new(),
             record_rows: true,
+            zero_padding_ranges: Vec::new(),
+            #[cfg(feature = "research-typed-state")]
+            extension_product_rows: Vec::new(),
             builder_brand: next_builder_brand(),
             deferred_witness_slots: Vec::new(),
             pending_deferred_witness_slots: 0,
@@ -552,6 +592,94 @@ impl FieldR1csBuilder {
         b
     }
 
+    /// Begin an independent witness section at its frozen wire offset.
+    /// The section may read wire zero and the wires it allocates itself.
+    #[cfg(feature = "research-typed-state")]
+    pub fn isolated_witness_section(&self, start: usize) -> Option<Self> {
+        if self.record_rows
+            || self.symbolic_product_aliases
+            || self.product_observer.is_some()
+            || start < self.num_wires()
+            || start > u32::MAX as usize
+        {
+            return None;
+        }
+        let mut section = Self::new_witness_only();
+        section.values.resize(start, F128::ZERO);
+        section.deferred_witness_slots.resize(start, 0);
+        section.fused_boolean_pins = self.fused_boolean_pins;
+        section.reuse_linear_rows = self.reuse_linear_rows;
+        Some(section)
+    }
+
+    /// Replace the section's reserved prefix with the completed witness.
+    /// The prefix retains ownership of its deferred slots.
+    #[cfg(feature = "research-typed-state")]
+    pub fn attach_witness_section(
+        &mut self,
+        start: usize,
+        mut section: Self,
+    ) -> Result<(), &'static str> {
+        if self.record_rows
+            || section.record_rows
+            || self.symbolic_product_aliases
+            || section.symbolic_product_aliases
+            || self.product_observer.is_some()
+            || section.product_observer.is_some()
+            || self.fused_boolean_pins != section.fused_boolean_pins
+            || self.reuse_linear_rows != section.reuse_linear_rows
+        {
+            return Err("incompatible witness builders");
+        }
+        if start != self.num_wires() || section.values.len() < start {
+            return Err("witness section offset");
+        }
+        if section.pending_deferred_witness_slots != 0
+            || section.pending_deferred_constraint_slots != 0
+        {
+            return Err("pending wire in the isolated section");
+        }
+        if self.boolean_pin_stats.boolean_checks + section.boolean_pin_stats.boolean_checks >= 4096
+            || section
+                .checked_boolean_gates
+                .iter()
+                .any(|key| self.checked_boolean_gates.contains(key))
+        {
+            return Err("overlapping or rotating Boolean gate cache");
+        }
+        if section
+            .tower_bit_wires
+            .keys()
+            .any(|key| self.tower_bit_wires.contains_key(key))
+        {
+            return Err("overlapping tower bit cache");
+        }
+        section.values[..start].copy_from_slice(&self.values);
+        section.deferred_witness_slots[..start].copy_from_slice(&self.deferred_witness_slots);
+        self.values = section.values;
+        self.deferred_witness_slots = section.deferred_witness_slots;
+        self.publics.extend(section.publics);
+        self.zero_padding_ranges.extend(section.zero_padding_ranges);
+        self.extension_product_rows
+            .extend(section.extension_product_rows);
+        self.reused_linear_pins += section.reused_linear_pins;
+        self.tower_bit_wires.extend(section.tower_bit_wires);
+        self.tower_bit_nested_bytes += section.tower_bit_nested_bytes;
+        self.checked_boolean_gates
+            .extend(section.checked_boolean_gates);
+        self.checked_boolean_gate_bytes += section.checked_boolean_gate_bytes;
+        self.boolean_pin_stats.fused_assertions += section.boolean_pin_stats.fused_assertions;
+        self.boolean_pin_stats.boolean_checks += section.boolean_pin_stats.boolean_checks;
+        self.boolean_pin_stats.constant_assertions_removed +=
+            section.boolean_pin_stats.constant_assertions_removed;
+        self.product_alias_stats.extension_products +=
+            section.product_alias_stats.extension_products;
+        self.product_alias_stats.extension_squares += section.product_alias_stats.extension_squares;
+        self.product_alias_stats.extension_materializations +=
+            section.product_alias_stats.extension_materializations;
+        Ok(())
+    }
+
     pub fn enable_symbolic_product_aliases(&mut self) {
         assert!(!self.symbolic_product_aliases);
         self.symbolic_product_aliases = true;
@@ -583,12 +711,13 @@ impl FieldR1csBuilder {
     fn record_pinned_bit(&mut self, expression: &LinExpr, expected: F128) {
         if let &[(wire, coefficient)] = expression.terms.as_slice() {
             if coefficient != F128::ZERO {
-                let value = if coefficient == F128::ONE {
-                    expression.constant + expected
-                } else {
-                    (expression.constant + expected) * coefficient.inv()
-                };
-                self.record_constrained_bit(Wire(wire), value);
+                // A nonzero scalar maps 0 to 0 and 1 to itself.
+                let target = expression.constant + expected;
+                if target == F128::ZERO {
+                    self.record_constrained_bit(Wire(wire), F128::ZERO);
+                } else if target == coefficient {
+                    self.record_constrained_bit(Wire(wire), F128::ONE);
+                }
             }
         }
     }
@@ -693,6 +822,71 @@ impl FieldR1csBuilder {
 
     pub fn reused_linear_pins(&self) -> usize {
         self.reused_linear_pins
+    }
+
+    #[cfg(feature = "research-typed-state")]
+    pub fn can_append_zero_witness_run(&self) -> bool {
+        !self.record_rows
+            && self.fused_boolean_pins
+            && self.reuse_linear_rows
+            && !self.symbolic_product_aliases
+            && self.product_observer.is_none()
+            && self.pending_deferred_witness_slots == 0
+            && self.pending_deferred_constraint_slots == 0
+    }
+
+    /// Capture a run that neither consumes earlier slot flags nor leaves
+    /// caches, public cells or deferred work for the enclosing builder.
+    #[cfg(feature = "research-typed-state")]
+    pub fn capture_zero_witness_run(&self, start: usize) -> Option<ZeroWitnessRun> {
+        let slots = self.deferred_witness_slots.get(start..)?;
+        let constrained_bits = slots
+            .iter()
+            .filter(|&&slot| slot & CONSTRAINED_ZERO != 0)
+            .count();
+        let expected_stats = ProductAliasObservation {
+            constrained_bits,
+            ..Default::default()
+        };
+        if !self.can_append_zero_witness_run()
+            || self.values[start..]
+                .iter()
+                .any(|&value| value != F128::ZERO)
+            || self.deferred_witness_slots[..start]
+                .iter()
+                .any(|&slot| slot != 0)
+            || slots
+                .iter()
+                .any(|&slot| slot & !(CANONICAL_ZERO | CONSTRAINED_ZERO) != 0)
+            || !self.publics.is_empty()
+            || !self.zero_padding_ranges.is_empty()
+            || !self.tower_bit_wires.is_empty()
+            || !self.checked_boolean_gates.is_empty()
+            || !self.extension_product_rows.is_empty()
+            || self.reused_linear_pins != 0
+            || self.boolean_pin_stats != BooleanPinObservation::default()
+            || self.product_alias_stats != expected_stats
+        {
+            return None;
+        }
+        Some(ZeroWitnessRun {
+            slots: slots.to_vec(),
+            constrained_bits,
+        })
+    }
+
+    /// Append the captured cells at a new position in the same symbolic shape.
+    #[cfg(feature = "research-typed-state")]
+    pub fn append_zero_witness_run(&mut self, run: &ZeroWitnessRun) -> Option<u32> {
+        if !self.can_append_zero_witness_run() {
+            return None;
+        }
+        let start = self.next_wire();
+        let end = self.checked_allocation_end(run.slots.len());
+        self.values.resize(end, F128::ZERO);
+        self.deferred_witness_slots.extend_from_slice(&run.slots);
+        self.product_alias_stats.constrained_bits += run.constrained_bits;
+        Some(start)
     }
 
     fn bind_linear_pin_in_free_row(&mut self, expression: &LinExpr, expected: F128) -> bool {
@@ -806,6 +1000,7 @@ impl FieldR1csBuilder {
         } else {
             self.commit_wire(F128::ZERO, &[], &[]);
         }
+        self.record_canonical_zero(Wire(wire));
         self.boolean_pin_stats.fused_assertions += 1;
     }
 
@@ -951,12 +1146,201 @@ impl FieldR1csBuilder {
 
     /// Free (unconstrained) input wire: tautology row `z_i = z_i · 1`.
     pub fn alloc_f128(&mut self, value: F128) -> Wire {
-        let w = self.next_wire();
-        let wire = self.commit_wire(value, &[(w, F128::ONE)], &[(0, F128::ONE)]);
+        let wire = self.alloc_stable_f128(value);
         if self.reuse_linear_rows {
             self.deferred_witness_slots[wire.0 as usize] |= ELIGIBLE_LINEAR_ROW;
         }
         wire
+    }
+
+    /// Append contiguous free-input cells in the same order as alloc_f128.
+    pub fn alloc_f128_slice(&mut self, values: &[F128]) {
+        if self.record_rows {
+            for &value in values {
+                self.alloc_f128(value);
+            }
+            return;
+        }
+        let state = if self.reuse_linear_rows {
+            ELIGIBLE_LINEAR_ROW
+        } else {
+            0
+        };
+        self.append_witness_cells(values, state);
+    }
+
+    /// Append the same Boolean rows as consecutive calls to `alloc_bool`.
+    pub fn alloc_boolean_slice(&mut self, values: &[F128]) {
+        assert!(
+            values
+                .iter()
+                .all(|&value| value == F128::ZERO || value == F128::ONE)
+        );
+        if self.record_rows {
+            for &value in values {
+                self.alloc_bool(value == F128::ONE);
+            }
+        } else {
+            self.append_witness_cells(values, 0);
+        }
+    }
+
+    fn append_witness_cells(&mut self, values: &[F128], state: u8) {
+        let end = self.checked_allocation_end(values.len());
+        self.values.extend_from_slice(values);
+        self.deferred_witness_slots.resize(end, state);
+    }
+
+    fn checked_allocation_end(&self, count: usize) -> usize {
+        let end = self.values.len().checked_add(count).expect("wire count");
+        assert!(end <= u32::MAX as usize);
+        end
+    }
+
+    /// Reserve a raw field source cell whose row stays a free-input row.
+    /// Equality pins on an independently opened view use separate rows.
+    pub fn alloc_stable_f128(&mut self, value: F128) -> Wire {
+        let wire = self.next_wire();
+        self.commit_wire(value, &[(wire, F128::ONE)], &[(0, F128::ONE)])
+    }
+
+    /// Allocate one checked source copy while preserving physical slice width.
+    /// This allocation does not use symbolic multiplication aliases.
+    pub fn alloc_copy_f128(&mut self, source: Wire) -> Wire {
+        assert!(
+            !self.expression_contains_pending_deferred(&LinExpr::from_wire(source)),
+            "cannot copy an unsealed deferred witness slot"
+        );
+        let value = self.values[source.0 as usize];
+        self.commit_wire(value, &[(source.0, F128::ONE)], &[(0, F128::ONE)])
+    }
+
+    /// Allocate exactly one wire constrained to a bank-defined constant.
+    /// The matrix binds the value without adding a public-input lane.
+    pub fn alloc_constant_f128(&mut self, value: F128) -> Wire {
+        if value == F128::ZERO {
+            self.commit_wire(value, &[], &[(0, F128::ONE)])
+        } else {
+            self.commit_wire(value, &[(0, value)], &[(0, F128::ONE)])
+        }
+    }
+
+    /// Append equal bank constants with unchanged row positions.
+    pub fn alloc_constant_run(&mut self, value: F128, count: usize) {
+        if self.record_rows {
+            for _ in 0..count {
+                self.alloc_constant_f128(value);
+            }
+        } else {
+            let end = self.checked_allocation_end(count);
+            self.values.resize(end, value);
+            self.deferred_witness_slots.resize(end, 0);
+        }
+    }
+
+    /// Allocate the legacy free-input row and record its canonical zero value.
+    /// This metadata preserves the original matrix and wire numbering.
+    pub fn alloc_zero_padding(&mut self) -> Wire {
+        let wire = self.alloc_f128(F128::ZERO);
+        self.record_zero_padding(wire);
+        wire
+    }
+
+    /// Append canonical padding and record the same merged wire range.
+    pub fn alloc_zero_padding_run(&mut self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        if self.record_rows {
+            for _ in 0..count {
+                self.alloc_zero_padding();
+            }
+            return;
+        }
+        let start = self.num_wires();
+        let end = self.checked_allocation_end(count);
+        let mut flags = if self.reuse_linear_rows {
+            ELIGIBLE_LINEAR_ROW
+        } else {
+            0
+        };
+        if cfg!(feature = "research-typed-state") {
+            flags |= CANONICAL_ZERO;
+        }
+        self.values.resize(end, F128::ZERO);
+        self.deferred_witness_slots.resize(end, flags);
+        self.record_zero_padding_range(start as u32, end as u32);
+    }
+
+    pub fn alloc_boolean_padding(&mut self) -> Wire {
+        let wire = self.alloc_bool(false);
+        self.record_zero_padding(wire);
+        wire
+    }
+
+    fn record_zero_padding(&mut self, wire: Wire) {
+        self.record_canonical_zero(wire);
+        self.record_zero_padding_range(wire.0, wire.0 + 1);
+    }
+
+    fn record_zero_padding_range(&mut self, start: u32, new_end: u32) {
+        if let Some((_, end)) = self.zero_padding_ranges.last_mut() {
+            if *end == start {
+                *end = new_end;
+                return;
+            }
+        }
+        self.zero_padding_ranges.push((start, new_end));
+    }
+
+    pub fn zero_padding_ranges(&self) -> &[(u32, u32)] {
+        &self.zero_padding_ranges
+    }
+
+    fn record_canonical_zero(&mut self, wire: Wire) {
+        #[cfg(feature = "research-typed-state")]
+        {
+            assert_eq!(self.values[wire.0 as usize], F128::ZERO);
+            self.deferred_witness_slots[wire.0 as usize] |= CANONICAL_ZERO;
+        }
+        #[cfg(not(feature = "research-typed-state"))]
+        let _ = wire;
+    }
+
+    /// Bank-defined zero representation for padding, assertion scratch cells
+    /// and individual wires constrained to zero by unconditional pins.
+    /// Slot selection depends on the construction, rather than witness values.
+    pub fn canonical_zero_ranges(&self) -> Vec<(u32, u32)> {
+        #[cfg(feature = "research-typed-state")]
+        {
+            let mut ranges: Vec<(u32, u32)> = Vec::new();
+            for (wire, flags) in self.deferred_witness_slots.iter().enumerate() {
+                if flags & (CANONICAL_ZERO | CONSTRAINED_ZERO) == 0 {
+                    continue;
+                }
+                assert_eq!(self.values[wire], F128::ZERO, "canonical zero value drift");
+                let wire = wire as u32;
+                if let Some((_, end)) = ranges.last_mut() {
+                    if *end == wire {
+                        *end += 1;
+                        continue;
+                    }
+                }
+                ranges.push((wire, wire + 1));
+            }
+            ranges
+        }
+        #[cfg(not(feature = "research-typed-state"))]
+        self.zero_padding_ranges.clone()
+    }
+
+    /// Exact Karatsuba row triples emitted by extension multiplication.
+    /// The original constraints and witness are retained.
+    pub fn extension_product_rows(&self) -> &[[u32; 3]] {
+        #[cfg(feature = "research-typed-state")]
+        return &self.extension_product_rows;
+        #[cfg(not(feature = "research-typed-state"))]
+        &[]
     }
 
     /// Allocate one free input whose value may be replaced exactly once by
@@ -1115,6 +1499,70 @@ impl FieldR1csBuilder {
         self.commit_wire(v, &[(w, F128::ONE)], &[(w, F128::ONE)])
     }
 
+    /// Multiply a difference by the switch wire of a permutation network.
+    /// Witness-only assembly evaluates the payload when the switch is set.
+    pub fn switch_delta(&mut self, switch: Wire, left: &LinExpr, right: &LinExpr) -> LinExpr {
+        if left.terms == right.terms {
+            return LinExpr::from_wire(switch).scale(left.constant + right.constant);
+        }
+        let index = switch.0 as usize;
+        if self.record_rows
+            || self.symbolic_product_aliases
+            || self.product_observer.is_some()
+            || self.deferred_witness_slots[index] & PENDING_WITNESS_VALUE != 0
+            || self.expression_contains_pending_deferred(left)
+            || self.expression_contains_pending_deferred(right)
+        {
+            let switch = LinExpr::from_wire(switch);
+            return LinExpr::from_wire(self.mul(&switch, &left.add(right)));
+        }
+        let scalar = self.values[index];
+        let value = if scalar == F128::ZERO {
+            F128::ZERO
+        } else {
+            let difference = left.eval(&self.values) + right.eval(&self.values);
+            if scalar == F128::ONE {
+                difference
+            } else {
+                scalar * difference
+            }
+        };
+        LinExpr::from_wire(self.commit_wire(value, &[], &[]))
+    }
+
+    /// Evaluate the majority gate with an optional constant in its first
+    /// operand, preserving the product wire of the frozen relation.
+    pub fn witness_majority(
+        &mut self,
+        x: &LinExpr,
+        y: &LinExpr,
+        z: &LinExpr,
+        x_constant: F128,
+    ) -> Option<LinExpr> {
+        if self.record_rows
+            || self.symbolic_product_aliases
+            || self.product_observer.is_some()
+            || x.terms == z.terms
+            || y.terms == z.terms
+            || self.expression_contains_pending_deferred(x)
+            || self.expression_contains_pending_deferred(y)
+            || self.expression_contains_pending_deferred(z)
+        {
+            return None;
+        }
+        let common = z.eval(&self.values);
+        let left = x.eval(&self.values) + common + x_constant;
+        let right = y.eval(&self.values) + common;
+        let wire = self.commit_wire(left * right, &[], &[]);
+        let mut terms = Vec::with_capacity(z.terms.len() + 1);
+        terms.extend_from_slice(&z.terms);
+        terms.push((wire.0, F128::ONE));
+        Some(LinExpr {
+            terms,
+            constant: z.constant,
+        })
+    }
+
     /// One multiplication constraint: new wire `w = x · y`.
     pub fn mul(&mut self, x: &LinExpr, y: &LinExpr) -> Wire {
         assert!(
@@ -1155,11 +1603,26 @@ impl FieldR1csBuilder {
     /// Karatsuba product. Linear recombination by the extension constant is
     /// symbolic and adds no rows.
     pub fn mul_f256(&mut self, x: &ExtExpr, y: &ExtExpr) -> ExtExpr {
-        let v0 = LinExpr::from_wire(self.mul(&x.lo, &y.lo));
-        let v1 = LinExpr::from_wire(self.mul(&x.hi, &y.hi));
-        let x_sum = x.lo.add(&x.hi);
-        let y_sum = y.lo.add(&y.hi);
-        let v_sum = LinExpr::from_wire(self.mul(&x_sum, &y_sum));
+        self.product_alias_stats.extension_products += 1;
+        let first = self.next_wire();
+        let wires = if self.can_evaluate_witness_only(&[&x.lo, &x.hi, &y.lo, &y.hi]) {
+            let x = x.eval(&self.values);
+            let y = y.eval(&self.values);
+            let products = [x.lo * y.lo, x.hi * y.hi, (x.lo + x.hi) * (y.lo + y.hi)];
+            self.append_witness_cells(&products, 0);
+            [Wire(first), Wire(first + 1), Wire(first + 2)]
+        } else {
+            let v0 = self.mul(&x.lo, &y.lo);
+            let v1 = self.mul(&x.hi, &y.hi);
+            let v_sum = self.mul(&x.lo.add(&x.hi), &y.lo.add(&y.hi));
+            [v0, v1, v_sum]
+        };
+        let [v0, v1, v_sum] = wires.map(LinExpr::from_wire);
+        #[cfg(feature = "research-typed-state")]
+        if self.num_wires() as u32 == first + 3 {
+            self.extension_product_rows
+                .push([first, first + 1, first + 2]);
+        }
         ExtExpr {
             lo: v0.add(&v1.scale(F256::EXTENSION_TAU)),
             hi: v0.add(&v_sum),
@@ -1170,6 +1633,7 @@ impl FieldR1csBuilder {
     /// In the quadratic tower, `(a + bu)^2 = a^2 + tau*b^2 + b^2*u`, so the
     /// cross product used by a general Karatsuba multiplication is absent.
     pub fn square_f256(&mut self, value: &ExtExpr) -> ExtExpr {
+        self.product_alias_stats.extension_squares += 1;
         let lo_square = LinExpr::from_wire(self.mul(&value.lo, &value.lo));
         let hi_square = LinExpr::from_wire(self.mul(&value.hi, &value.hi));
         ExtExpr {
@@ -1196,19 +1660,41 @@ impl FieldR1csBuilder {
             })
     }
 
+    fn can_evaluate_witness_only(&self, expressions: &[&LinExpr]) -> bool {
+        !self.record_rows
+            && !self.symbolic_product_aliases
+            && self.product_observer.is_none()
+            && !expressions
+                .iter()
+                .any(|expr| self.expression_contains_pending_deferred(expr))
+    }
+
+    /// Generated witness values may be used for a linear operand when the
+    /// builder only records values and every operand is already settled.
+    pub fn can_evaluate_witness_projection(&self, operands: &[ExtExpr]) -> bool {
+        !self.record_rows
+            && !self.symbolic_product_aliases
+            && self.product_observer.is_none()
+            && !operands.iter().any(|operand| {
+                self.expression_contains_pending_deferred(&operand.lo)
+                    || self.expression_contains_pending_deferred(&operand.hi)
+            })
+    }
+
     /// Materialize an expression into a single wire (`w = expr · 1`).
     pub fn materialize(&mut self, expr: &LinExpr) -> Wire {
         self.mul(expr, &self.one())
     }
 
     pub fn materialize_f256(&mut self, expr: &ExtExpr) -> (Wire, Wire) {
+        self.product_alias_stats.extension_materializations += 1;
         (self.materialize(&expr.lo), self.materialize(&expr.hi))
     }
 
     /// Assert `expr == expected` (one wire, self-cancelling row:
     /// `z_w = (z_w + expr + expected) · 1` ⇒ `expr + expected = 0`).
     pub fn pin_f128(&mut self, expr: &LinExpr, expected: F128) {
-        if self.symbolic_product_aliases {
+        if self.symbolic_product_aliases || cfg!(feature = "research-typed-state") {
             self.record_pinned_bit(expr, expected);
         }
         if self.fused_boolean_pins && expr.is_const() && expr.constant == expected {
@@ -1219,13 +1705,15 @@ impl FieldR1csBuilder {
             return;
         }
         if !self.record_rows {
-            self.commit_wire(F128::ZERO, &[], &[]);
+            let wire = self.commit_wire(F128::ZERO, &[], &[]);
+            self.record_canonical_zero(wire);
             return;
         }
         let w = self.next_wire();
         let full = expr.add(&LinExpr::from_wire(Wire(w))).add_const(expected);
         let a_row = Self::expr_to_row(&full);
-        self.commit_wire(F128::ZERO, &a_row, &[(0, F128::ONE)]);
+        let wire = self.commit_wire(F128::ZERO, &a_row, &[(0, F128::ONE)]);
+        self.record_canonical_zero(wire);
     }
 
     pub fn pin_f256(&mut self, expr: &ExtExpr, expected: F256) {
@@ -1419,6 +1907,14 @@ impl FieldR1csBuilder {
 
     /// `x^7` — 4 multiplications (x², x⁴, x³, x⁷), the Poseidon2b S-box.
     pub fn pow7(&mut self, x: &LinExpr) -> LinExpr {
+        if self.can_evaluate_witness_only(&[x]) {
+            let x = x.eval(&self.values);
+            let x2 = x * x;
+            let x4 = x2 * x2;
+            let x3 = x2 * x;
+            self.append_witness_cells(&[x2, x4, x3, x4 * x3], 0);
+            return LinExpr::from_wire(Wire(self.next_wire() - 1));
+        }
         let x2 = LinExpr::from_wire(self.mul(x, x));
         let x4 = LinExpr::from_wire(self.mul(&x2, &x2));
         let x3 = LinExpr::from_wire(self.mul(&x2, x));
@@ -1458,30 +1954,61 @@ impl FieldR1csBuilder {
             !self.expression_contains_pending_deferred(expr),
             "cannot decompose an unsealed deferred witness slot"
         );
+        let operand = match (expr.constant, expr.terms.as_slice()) {
+            (F128::ZERO, [(wire, F128::ONE)]) => TowerBitOperand::Wire(*wire),
+            _ => TowerBitOperand::Affine {
+                constant: f128_to_u128(expr.constant),
+                terms: expr
+                    .terms
+                    .iter()
+                    .map(|(wire, coefficient)| (*wire, f128_to_u128(*coefficient)))
+                    .collect(),
+            },
+        };
         let key = TowerBitKey {
             width: n_bits,
-            constant: f128_to_u128(expr.constant),
-            terms: expr
-                .terms
-                .iter()
-                .map(|(wire, coefficient)| (*wire, f128_to_u128(*coefficient)))
-                .collect(),
+            operand,
         };
         if let Some(bits) = self.tower_bit_wires.get(&key) {
             return bits.clone();
         }
-        let value = noid_core::hardware::flat_to_tower_u128(f128_to_u128(expr.eval(&self.values)));
-        let bits: Vec<Wire> = (0..n_bits)
-            .map(|i| self.alloc_bool((value >> i) & 1 == 1))
-            .collect();
+        let source = expr.eval(&self.values);
+        let value = if source == F128::ZERO {
+            0
+        } else {
+            noid_core::hardware::flat_to_tower_u128(f128_to_u128(source))
+        };
+        let start = self.num_wires();
+        let end = self.checked_allocation_end(n_bits);
+        if self.record_rows {
+            for i in 0..n_bits {
+                self.alloc_bool((value >> i) & 1 != 0);
+            }
+        } else {
+            if value == 0 {
+                self.values.resize(end, F128::ZERO);
+            } else {
+                self.values.extend((0..n_bits).map(|i| {
+                    if (value >> i) & 1 == 0 {
+                        F128::ZERO
+                    } else {
+                        F128::ONE
+                    }
+                }));
+            }
+            self.deferred_witness_slots.resize(end, 0);
+        }
+        let bits: Vec<Wire> = (start..end).map(|wire| Wire(wire as u32)).collect();
         let retained_bits = bits.clone();
+        let operand_bytes = match &key.operand {
+            TowerBitOperand::Wire(_) => 0,
+            TowerBitOperand::Affine { terms, .. } => terms
+                .capacity()
+                .saturating_mul(core::mem::size_of::<(u32, u128)>()),
+        };
         self.tower_bit_nested_bytes = self
             .tower_bit_nested_bytes
-            .saturating_add(
-                key.terms
-                    .capacity()
-                    .saturating_mul(core::mem::size_of::<(u32, u128)>()),
-            )
+            .saturating_add(operand_bytes)
             .saturating_add(
                 retained_bits
                     .capacity()
@@ -1521,7 +2048,7 @@ impl FieldR1csBuilder {
 struct PoseidonFlatTables {
     rc: [[F128; N_ROUNDS]; STATE_SIZE],
     mds_full: [[F128; STATE_SIZE]; STATE_SIZE],
-    mds_partial: [[F128; STATE_SIZE]; STATE_SIZE],
+    partial_diagonal: [F128; STATE_SIZE],
 }
 
 fn poseidon_flat_tables() -> &'static PoseidonFlatTables {
@@ -1533,18 +2060,20 @@ fn poseidon_flat_tables() -> &'static PoseidonFlatTables {
                 rc[i][r] = flat_const(ROUND_CONSTANTS[i][r]);
             }
         }
-        let mut mds_full = [[F128::ZERO; STATE_SIZE]; STATE_SIZE];
-        let mut mds_partial = [[F128::ZERO; STATE_SIZE]; STATE_SIZE];
-        for i in 0..STATE_SIZE {
-            for j in 0..STATE_SIZE {
-                mds_full[i][j] = flat_const(MDS_FULL[i][j]);
-                mds_partial[i][j] = flat_const(MDS_PARTIAL[i][j]);
-            }
-        }
+        let mds_full = MDS_FULL.map(|row| row.map(flat_const));
+        let partial_diagonal = std::array::from_fn(|lane| {
+            let row = &MDS_PARTIAL[lane];
+            assert!(
+                row.iter()
+                    .enumerate()
+                    .all(|(column, &value)| lane == column || value == 1)
+            );
+            flat_const(row[lane] ^ 1)
+        });
         PoseidonFlatTables {
             rc,
             mds_full,
-            mds_partial,
+            partial_diagonal,
         }
     })
 }
@@ -1554,12 +2083,24 @@ fn apply_mds_symbolic(
     mds: &[[F128; STATE_SIZE]; STATE_SIZE],
 ) -> [LinExpr; STATE_SIZE] {
     std::array::from_fn(|i| {
-        let mut acc = LinExpr::zero();
-        for j in 0..STATE_SIZE {
-            acc = acc.add(&state[j].scale(mds[i][j]));
+        let mut acc = state[0].scale(mds[i][0]);
+        for j in 1..STATE_SIZE {
+            acc.add_assign(&state[j].scale(mds[i][j]));
         }
         acc
     })
+}
+
+fn apply_partial_mds_symbolic(
+    state: &[LinExpr; STATE_SIZE],
+    diagonal: &[F128; STATE_SIZE],
+) -> [LinExpr; STATE_SIZE] {
+    // The partial matrix is the all-ones matrix plus a diagonal.
+    let mut shared = state[0].clone();
+    for lane in &state[1..] {
+        shared.add_assign(lane);
+    }
+    std::array::from_fn(|lane| shared.add(&state[lane].scale(diagonal[lane])))
 }
 
 /// In-circuit Poseidon2b permutation over flat-basis state lanes.
@@ -1576,14 +2117,14 @@ pub fn poseidon2b_permute(
     for r in 0..N_ROUNDS {
         if !(F_ROUNDS / 2..F_ROUNDS / 2 + P_ROUNDS).contains(&r) {
             for (i, lane) in state.iter_mut().enumerate() {
-                let x = lane.add_const(t.rc[i][r]);
-                *lane = b.pow7(&x);
+                lane.constant += t.rc[i][r];
+                *lane = b.pow7(lane);
             }
             state = apply_mds_symbolic(&state, &t.mds_full);
         } else {
-            let x = state[0].add_const(t.rc[0][r]);
-            state[0] = b.pow7(&x);
-            state = apply_mds_symbolic(&state, &t.mds_partial);
+            state[0].constant += t.rc[0][r];
+            state[0] = b.pow7(&state[0]);
+            state = apply_partial_mds_symbolic(&state, &t.partial_diagonal);
         }
     }
     state
@@ -2714,6 +3255,230 @@ mod tests {
     use noid_core::hardware::clmul_gcm;
     use noid_core::{Block128, TowerField};
     use noid_poseidon2b::native::permutation::Poseidon2bPermutation;
+
+    #[test]
+    fn bulk_witness_rows_match_individual_allocations() {
+        for record_rows in [false, true] {
+            let builder = || {
+                let mut builder = if record_rows {
+                    FieldR1csBuilder::new()
+                } else {
+                    FieldR1csBuilder::new_witness_only()
+                };
+                builder.enable_reused_linear_rows();
+                builder
+            };
+            let mut bulk = builder();
+            let mut reference = builder();
+            bulk.alloc_zero_padding();
+            bulk.alloc_zero_padding_run(3);
+            bulk.alloc_constant_run(F128::ONE, 2);
+            bulk.alloc_boolean_slice(&[F128::ONE, F128::ZERO]);
+            bulk.alloc_zero_padding_run(1);
+            for _ in 0..4 {
+                reference.alloc_zero_padding();
+            }
+            for _ in 0..2 {
+                reference.alloc_constant_f128(F128::ONE);
+            }
+            reference.alloc_bool(true);
+            reference.alloc_bool(false);
+            reference.alloc_zero_padding();
+            assert_eq!(bulk.values, reference.values);
+            assert_eq!(
+                bulk.deferred_witness_slots,
+                reference.deferred_witness_slots
+            );
+            assert_eq!(bulk.zero_padding_ranges(), reference.zero_padding_ranges());
+            if record_rows {
+                let (bulk_matrix, _) = bulk.build();
+                let (reference_matrix, _) = reference.build();
+                assert_eq!(
+                    bulk_matrix.structural_statement_digest(),
+                    reference_matrix.structural_statement_digest(),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tower_bit_cache_preserves_expression_identity_and_width() {
+        for record_rows in [false, true] {
+            let mut builder = if record_rows {
+                FieldR1csBuilder::new()
+            } else {
+                FieldR1csBuilder::new_witness_only()
+            };
+            let packed = LinExpr::from_wire(builder.alloc_f128(flat_const(6)));
+            let zero = LinExpr::from_wire(builder.alloc_f128(F128::ZERO));
+            let direct = builder.alloc_tower_bits_cached(&packed, 3);
+            assert_eq!(direct, builder.alloc_tower_bits_cached(&packed, 3));
+            let affine = packed.add(&zero);
+            let expanded = builder.alloc_tower_bits_cached(&affine, 3);
+            assert_eq!(expanded, builder.alloc_tower_bits_cached(&affine, 3));
+            assert_ne!(direct, expanded);
+            for wires in [direct, expanded] {
+                let values = wires.iter().map(|wire| builder.values()[wire.0 as usize]);
+                assert!(values.eq([F128::ZERO, F128::ONE, F128::ONE]));
+            }
+            let wider = builder.alloc_tower_bits_cached(&packed, 4);
+            assert_eq!(wider.len(), 4);
+            assert_eq!(builder.values()[wider[3].0 as usize], F128::ZERO);
+            let zeros = builder.alloc_tower_bits_cached(&zero, 4);
+            assert!(
+                zeros
+                    .iter()
+                    .all(|wire| builder.values()[wire.0 as usize] == F128::ZERO)
+            );
+        }
+    }
+
+    #[test]
+    fn symbolic_partial_mds_matches_matrix() {
+        let a = LinExpr::from_wire(Wire(1));
+        let b = LinExpr::from_wire(Wire(2));
+        let c = LinExpr::from_wire(Wire(3));
+        let state = [
+            a.add(&b).add_const(flat_const(3)),
+            a.scale(flat_const(5)).add(&c),
+            b.add(&c).add_const(F128::ONE),
+            LinExpr::constant(flat_const(7)),
+        ];
+        let dense = MDS_PARTIAL.map(|row| row.map(flat_const));
+        let expected = apply_mds_symbolic(&state, &dense);
+        assert_eq!(
+            apply_partial_mds_symbolic(&state, &poseidon_flat_tables().partial_diagonal),
+            expected
+        );
+    }
+
+    #[test]
+    fn direct_witness_products_match_recorded_rows() {
+        let run = |mut builder: FieldR1csBuilder| {
+            let a = LinExpr::from_wire(builder.alloc_f128(flat_const(7)));
+            let b = LinExpr::from_wire(builder.alloc_f128(flat_const(13)));
+            let x = a.add(&b).add_const(flat_const(24));
+            let x7 = builder.pow7(&x);
+            let left = ExtExpr::new(x7, b.clone());
+            let right = ExtExpr::new(a, x.add(&b));
+            let product = builder.mul_f256(&left, &right);
+            (builder, product)
+        };
+        let (reference, expected) = run(FieldR1csBuilder::new());
+        let (witness, actual) = run(FieldR1csBuilder::new_witness_only());
+        assert_eq!(expected, actual);
+        assert_eq!(reference.values(), witness.values());
+        assert_eq!(
+            reference.product_alias_observation(),
+            witness.product_alias_observation()
+        );
+        #[cfg(feature = "research-typed-state")]
+        assert_eq!(
+            reference.extension_product_rows,
+            witness.extension_product_rows
+        );
+    }
+
+    #[cfg(feature = "research-typed-state")]
+    #[test]
+    fn canonical_zeros_cover_pins_and_scratch_with_identical_matrix_and_witness() {
+        let build = |record_rows, input| {
+            let mut b = if record_rows {
+                FieldR1csBuilder::new()
+            } else {
+                FieldR1csBuilder::new_witness_only()
+            };
+            b.enable_fused_boolean_pins();
+            let x = LinExpr::from_wire(b.alloc_f128(input));
+            b.pin_f128(&x, F128::ZERO);
+            let gate = LinExpr::from_wire(b.alloc_bool(true));
+            b.pin_boolean_gated_zero(&gate, &x);
+            b.alloc_zero_padding();
+            let ranges = b.canonical_zero_ranges();
+            (b, ranges)
+        };
+        let (full, ranges) = build(true, F128::ZERO);
+        let (values, replay_ranges) = build(false, F128::ZERO);
+        assert_eq!(ranges, replay_ranges);
+        let (matrix, witness) = full.build();
+        let (_, replay) = values.build_witness_only();
+        assert_eq!(&witness[..replay.len()], replay);
+        assert!(matrix.satisfies(&witness));
+        assert!(ranges.iter().any(|&(start, end)| start <= 1 && 1 < end));
+        let compiled =
+            crate::compiled_state::CompiledState::with_zero_padding(&matrix, &ranges).unwrap();
+        let packed = compiled.pack(&witness).unwrap();
+        assert_eq!(compiled.unpack(&packed).unwrap(), witness);
+        assert!(compiled.satisfies(&packed));
+        for &(start, end) in &ranges {
+            assert!(
+                witness[start as usize..end as usize]
+                    .iter()
+                    .all(|v| *v == F128::ZERO)
+            );
+        }
+        let mut bad = witness.clone();
+        bad[1] = F128::ONE;
+        assert!(!matrix.satisfies(&bad));
+        assert!(compiled.pack(&bad).is_err());
+    }
+
+    #[test]
+    fn bank_constant_has_one_checked_wire_without_public_input() {
+        for aliases in [false, true] {
+            let mut builder = FieldR1csBuilder::new();
+            if aliases {
+                builder.enable_symbolic_product_aliases();
+            }
+            let initial = builder.num_wires();
+            let values = [F128::ZERO, F128::ONE, F128::new(0x8723, 0x8943)];
+            let wires: Vec<_> = values
+                .into_iter()
+                .map(|v| builder.alloc_constant_f128(v))
+                .collect();
+            assert_eq!(builder.num_wires(), initial + values.len());
+            assert!(builder.public_inputs().is_empty());
+            let (matrix, witness) = builder.build();
+            assert!(matrix.satisfies(&witness));
+            for (wire, value) in wires.iter().zip(values) {
+                assert_eq!(witness[wire.0 as usize], value);
+                let mut bad = witness.clone();
+                bad[wire.0 as usize] += F128::ONE;
+                assert!(!matrix.satisfies(&bad));
+            }
+        }
+    }
+
+    #[test]
+    fn checked_copy_preserves_slice_width_with_symbolic_aliases() {
+        for aliases in [false, true] {
+            let mut b = FieldR1csBuilder::new();
+            if aliases {
+                b.enable_symbolic_product_aliases();
+            }
+            let source = b.alloc_f128(F128::new(19, 23));
+            let before = b.num_wires();
+            let copy = b.alloc_copy_f128(source);
+            assert_eq!(copy.0 as usize, before);
+            assert_eq!(b.num_wires(), before + 1);
+            let (matrix, mut witness) = b.build();
+            assert!(matrix.satisfies(&witness));
+            witness[copy.0 as usize] += F128::ONE;
+            assert!(!matrix.satisfies(&witness));
+        }
+    }
+
+    #[test]
+    fn checked_copy_rejects_unsealed_deferred_source() {
+        let mut b = FieldR1csBuilder::new();
+        let (source, _seal) = b.alloc_deferred_f128(F128::ONE);
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                b.alloc_copy_f128(source)
+            }))
+            .is_err()
+        );
+    }
 
     #[test]
     fn deferred_witness_slot_is_builder_branded_and_single_use() {
