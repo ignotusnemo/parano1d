@@ -96,15 +96,12 @@ const T_NATIVE_OWNER_INDEX: &str = "native_carrier_idx";
 const T_RETENTION_META: &str = "retention_meta";
 const N_TABLES: u64 = 18 + super::native_payloads::TABLES.len() as u64;
 
-/// Minimum reclaimed-page search before the GC time budget may stop a scan.
-///
-/// HistoryStep terminals are close to one MiB and rotate through two bounded
-/// tables.  The libmdbx dynamic default is only about 2,044 pages on a small
-/// database; once free space becomes fragmented, that search can miss every
-/// suitable run and extend the file despite gigabytes already being free.
-/// 65,536 page numbers cover 256 MiB at the production 4 KiB page size. An
-/// explicit floor also avoids the small dynamic default on existing databases.
-const MDBX_RECLAIM_PAGE_SEARCH_LIMIT: u64 = 65_536;
+/// Keep searching at least this much free space for contiguous allocations
+/// even if earlier work in the write transaction consumed the GC time budget.
+/// The page list for a 4 KiB database holds up to 1 MiB of page numbers at
+/// this floor. Preserve the previous minimum on larger pages.
+const MDBX_RECLAIM_SEARCH_BYTES: u64 = 1 << 30;
+const MDBX_RECLAIM_MIN_PAGES: u64 = 65_536;
 
 /// Allow a fragmented database to search beyond the initial page list before
 /// extending the file. A full SGS1 segment needs 801 contiguous 4 KiB pages;
@@ -1827,19 +1824,6 @@ impl MdbxStore {
     /// Creates all tables on first run; subsequent opens reuse them.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         let db = geometry::open(path)?;
-        // SAFETY: `db` owns this live environment and has not been shared or
-        // started a transaction. The option changes only the local allocator.
-        // libmdbx 0.6 does not expose this setting through DatabaseOptions.
-        let result = unsafe {
-            mdbx_sys::mdbx_env_set_option(
-                db.ptr().0,
-                mdbx_sys::MDBX_opt_gc_time_limit,
-                MDBX_RECLAIM_TIME_BUDGET,
-            )
-        };
-        if result != mdbx_sys::MDBX_SUCCESS as i32 {
-            return Err(libmdbx::Error::from_err_code(result).into());
-        }
         // Ensure all named tables exist — idempotent on re-open.
         let txn = db.begin_rw_txn()?;
         let initialize_native_index = match txn.open_table(Some(T_NATIVE_OWNER_INDEX)) {
@@ -6508,7 +6492,7 @@ mod tests {
             txn.commit().unwrap();
         }
         drop(pinned);
-        assert!(store.db.freelist().unwrap() as u64 > MDBX_RECLAIM_PAGE_SEARCH_LIMIT);
+        assert!(store.db.freelist().unwrap() as u64 > MDBX_RECLAIM_MIN_PAGES);
         let last_page_before = store.db.info().unwrap().last_pgno();
 
         for id in 0..8u64 {
@@ -6518,18 +6502,58 @@ mod tests {
                 .unwrap();
             txn.commit().unwrap();
         }
-        {
+        // Model a write that has already spent its GC time budget. With the
+        // 256 MiB floor the newer fragmented records hide the old extent.
+        geometry::set_reclaim_time_budget(&store.db, 0).unwrap();
+        for page_floor in [MDBX_RECLAIM_MIN_PAGES, MDBX_RECLAIM_SEARCH_BYTES / 4096] {
+            geometry::set_allocator_option(
+                &store.db,
+                mdbx_sys::MDBX_opt_rp_augment_limit,
+                page_floor,
+            )
+            .unwrap();
             let txn = store.db.begin_rw_txn().unwrap();
+            let used_bytes = || {
+                let mut info = std::mem::MaybeUninit::uninit();
+                // SAFETY: this test holds the live write transaction and the
+                // success branch initializes the entire info structure.
+                unsafe {
+                    assert_eq!(
+                        mdbx_sys::mdbx_txn_info(txn.txn().0, info.as_mut_ptr(), false),
+                        0
+                    );
+                    info.assume_init().txn_space_used
+                }
+            };
+            let before = used_bytes();
             let segments = txn.open_table(Some(T_SEGMENTS)).unwrap();
             let terminals = txn.open_table(Some(T_HISTORY_STEP_TERMINALS)).unwrap();
-            let proofs = txn.open_table(Some(T_RECENT_BLOCKS)).unwrap();
+            let proofs = txn.open_table(Some(T_HISTORY_STEP_PROOF_OBJECTS)).unwrap();
             txn.put(&segments, 0u16.to_le_bytes(), &payload, WriteFlags::empty())
                 .unwrap();
-            for table in [&terminals, &proofs] {
-                txn.put(table, u64_key(1), &payload[..874_151], WriteFlags::empty())
-                    .unwrap();
+            txn.put(
+                &terminals,
+                u64_key(1),
+                &payload[..874_151],
+                WriteFlags::empty(),
+            )
+            .unwrap();
+            txn.put(
+                &proofs,
+                history_step_proof_object_key(1, [0; 32], 0),
+                &payload[..874_151],
+                WriteFlags::empty(),
+            )
+            .unwrap();
+            if page_floor == MDBX_RECLAIM_MIN_PAGES {
+                assert!(
+                    used_bytes() > before,
+                    "old search floor unexpectedly reused the extent"
+                );
+            } else {
+                assert!(used_bytes() <= before, "new search floor missed the extent");
+                txn.commit().unwrap();
             }
-            txn.commit().unwrap();
         }
         assert!(
             store.db.info().unwrap().last_pgno() <= last_page_before,

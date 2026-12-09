@@ -22,7 +22,6 @@ fn options(max_size: isize) -> DatabaseOptions {
         }),
         // Reuse recent contiguous retired pages before scanning older GC rows.
         liforeclaim: true,
-        rp_augment_limit: Some(super::MDBX_RECLAIM_PAGE_SEARCH_LIMIT),
         // Keep MDBX's native page-size selection. Existing databases retain
         // their page size, including 4 KiB databases opened on 16 KiB hosts.
         ..Default::default()
@@ -47,6 +46,14 @@ pub(super) fn open(path: &Path) -> libmdbx::Result<Database<NoWriteMap>> {
     while let Some(limit) = limits.next() {
         match Database::open_with_options(path, options(limit)) {
             Ok(db) => {
+                let page_size = u64::from(db.stat()?.page_size());
+                set_allocator_option(
+                    &db,
+                    mdbx_sys::MDBX_opt_rp_augment_limit,
+                    (super::MDBX_RECLAIM_SEARCH_BYTES / page_size)
+                        .max(super::MDBX_RECLAIM_MIN_PAGES),
+                )?;
+                set_reclaim_time_budget(&db, super::MDBX_RECLAIM_TIME_BUDGET)?;
                 if limit as u64 != MAP_LIMITS[0] {
                     tracing::info!(
                         map_limit_gib = db.info()?.map_size() / (1 << 30),
@@ -60,6 +67,28 @@ pub(super) fn open(path: &Path) -> libmdbx::Result<Database<NoWriteMap>> {
         }
     }
     Err(libmdbx::Error::TooLarge)
+}
+
+pub(super) fn set_reclaim_time_budget(
+    db: &Database<NoWriteMap>,
+    budget: u64,
+) -> libmdbx::Result<()> {
+    set_allocator_option(db, mdbx_sys::MDBX_opt_gc_time_limit, budget)
+}
+
+pub(super) fn set_allocator_option(
+    db: &Database<NoWriteMap>,
+    option: mdbx_sys::MDBX_option_t,
+    value: u64,
+) -> libmdbx::Result<()> {
+    // SAFETY: `db` holds a live environment for the duration of this call.
+    // Both supported options affect only process-local allocation policy.
+    let result = unsafe { mdbx_sys::mdbx_env_set_option(db.ptr().0, option, value) };
+    if result == mdbx_sys::MDBX_SUCCESS as i32 {
+        Ok(())
+    } else {
+        Err(libmdbx::Error::from_err_code(result))
+    }
 }
 
 #[cfg(test)]
