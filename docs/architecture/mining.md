@@ -122,9 +122,9 @@ explicit node setting and a bearer key.
 
 ## Fork choice
 
-Mining extends the highest-cumulative-work valid chain. Equal-work candidates
-use the lexicographically smaller block hash as a deterministic tie-break.
-Candidates that would replace the hard-finalized prefix are not eligible.
+Mining extends the highest-cumulative-work valid chain that preserves the
+hard-finalized prefix. The active [fork-choice rules](../protocol/consensus.md#fork-choice)
+resolve equal work.
 
 For deployment, see [Internal mining](../operate/internal-mining.md) or
 [External miner](../operate/external-miner.md). The exact nonce relation is in

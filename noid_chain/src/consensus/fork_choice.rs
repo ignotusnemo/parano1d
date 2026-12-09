@@ -3,38 +3,30 @@
 
 //! Fork choice rule: heaviest chain wins.
 //!
-//! Paranoid uses **cumulative PoW work** as the canonical chain selector,
-//! identical to Bitcoin's "most work" rule. Since PoW provides ordering
-//! only (not security), the rule keeps the chain deterministic.
+//! Paranoid selects the greatest cumulative PoW work among chains that
+//! preserve the local finalized prefix.
 //!
-//! Tie-break: if two chains have equal work, the lexicographically smaller
-//! block hash (byte 0 first) wins. This is deterministic and prevents
-//! accidental forks from timestamp ties.
+//! Before the proof-hash activation, equal work is resolved by tip hash.
+//! From activation onward, a node keeps its current tip at equal work.
 //!
 //! Reference: Bitcoin Core `src/chain.h::CChainWork`, Grin `chain/src/chain.rs`.
 
 use crate::consensus::difficulty::work_gt;
-use crate::consensus::params::CONSENSUS_FINALITY_DEPTH;
+use crate::consensus::params::{CONSENSUS_FINALITY_DEPTH, PROOF_HASH_ACTIVATION_HEIGHT};
 use crate::storage::FinalizedCheckpoint;
 
-/// Compare two chain tips by cumulative PoW work.
-///
-/// Work for a block = 2^256 / difficulty_target (more work = smaller target).
-/// We approximate work by comparing difficulty targets inversely: the chain
-/// whose tip required MORE work (smaller target) wins.
-///
-/// Returns `Ordering::Greater` if chain A has more work than chain B.
+/// Ordering by cumulative work and tip hash.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChainChoice {
     /// Chain A is heavier (should be canonical).
     A,
     /// Chain B is heavier (should be canonical).
     B,
-    /// Equal work: tie-broken by block hash.
+    /// Both the work and the tip hash match.
     Equal,
 }
 
-/// Full fork choice using cumulative chainwork (production API).
+/// Deterministic work and tip-hash ordering for candidates without an incumbent.
 ///
 /// # Arguments
 /// - `chainwork_a`: cumulative work for chain A (sum of block_work() for all blocks)
@@ -59,6 +51,21 @@ pub fn choose_chain_by_work(
         ChainChoice::B
     } else {
         ChainChoice::Equal
+    }
+}
+
+/// Return whether a candidate should displace an existing tip.
+pub fn candidate_supersedes_tip(
+    candidate_work: &[u8; 32],
+    candidate_hash: &[u8; 32],
+    tip_work: &[u8; 32],
+    tip_hash: &[u8; 32],
+    tip_height: u64,
+) -> bool {
+    if PROOF_HASH_ACTIVATION_HEIGHT.is_some_and(|activation| tip_height >= activation) {
+        work_gt(candidate_work, tip_work)
+    } else {
+        choose_chain_by_work(candidate_work, candidate_hash, tip_work, tip_hash) == ChainChoice::A
     }
 }
 
@@ -109,6 +116,31 @@ mod tests {
             choose_chain_by_work(&work, &h, &work, &h),
             ChainChoice::Equal
         );
+    }
+
+    #[test]
+    fn accepted_tip_keeps_equal_work_from_proof_hash_activation() {
+        let mut work = [0; 32];
+        work[0] = 7;
+        let mut heavier = work;
+        heavier[0] += 1;
+        let candidate = [0; 32];
+        let tip = [1; 32];
+        let before = PROOF_HASH_ACTIVATION_HEIGHT.map_or(u64::MAX, |height| height - 1);
+        assert!(candidate_supersedes_tip(
+            &work, &candidate, &work, &tip, before
+        ));
+        if let Some(height) = PROOF_HASH_ACTIVATION_HEIGHT {
+            assert!(!candidate_supersedes_tip(
+                &work, &candidate, &work, &tip, height
+            ));
+            assert!(!candidate_supersedes_tip(
+                &work, &candidate, &heavier, &tip, height
+            ));
+            assert!(candidate_supersedes_tip(
+                &heavier, &tip, &work, &candidate, height
+            ));
+        }
     }
 
     #[test]

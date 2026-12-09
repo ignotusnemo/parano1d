@@ -4836,6 +4836,8 @@ fn canonical_header_dag(
         ))
         .map_err(|error| format!("rebuild canonical header DAG at {height}: {error}"))?;
     }
+    dag.set_canonical_tip(ChainPoint::new(context.tip_height(), context.tip_hash()))
+        .map_err(|error| format!("set canonical HeaderDAG tip: {error}"))?;
     Ok(dag)
 }
 
@@ -4882,6 +4884,8 @@ fn reconcile_canonical_header_dag(
         ))
         .map_err(|error| format!("advance canonical HeaderDAG at {height}: {error}"))?;
     }
+    dag.set_canonical_tip(ChainPoint::new(context.tip_height(), context.tip_hash()))
+        .map_err(|error| format!("set canonical HeaderDAG tip: {error}"))?;
 
     let finalized_work = context
         .store
@@ -4948,14 +4952,12 @@ fn header_dag_has_unresolved_better_tip(
 ) -> bool {
     let best = dag.best_tip();
     best != canonical_tip
-        && matches!(
-            noid_chain::choose_chain_by_work(
-                &dag.best_work(),
-                &best.hash,
-                &canonical_work,
-                &canonical_tip.hash,
-            ),
-            noid_chain::consensus::fork_choice::ChainChoice::A
+        && noid_chain::consensus::fork_choice::candidate_supersedes_tip(
+            &dag.best_work(),
+            &best.hash,
+            &canonical_work,
+            &canonical_tip.hash,
+            canonical_tip.height,
         )
 }
 

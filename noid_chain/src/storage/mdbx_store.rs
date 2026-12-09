@@ -3103,14 +3103,12 @@ impl MdbxStore {
                 } else {
                     let ancestor_height = record.header.height.saturating_sub(1);
                     let reorg_depth = current_tip_height.saturating_sub(ancestor_height);
-                    let candidate_wins = matches!(
-                        crate::consensus::choose_chain_by_work(
-                            &target_record.cumulative_chainwork,
-                            &target_record.hash,
-                            &current_meta.cumulative_chainwork,
-                            &current_tip_hash,
-                        ),
-                        crate::consensus::fork_choice::ChainChoice::A
+                    let candidate_wins = crate::consensus::fork_choice::candidate_supersedes_tip(
+                        &target_record.cumulative_chainwork,
+                        &target_record.hash,
+                        &current_meta.cumulative_chainwork,
+                        &current_tip_hash,
+                        current_tip_height,
                     );
                     if !allow_nonfinal_rebase
                         || ancestor_height != last_matching_height

@@ -1834,14 +1834,12 @@ impl MdbxChainContext {
                 )),
             });
         }
-        if !matches!(
-            crate::consensus::fork_choice::choose_chain_by_work(
-                &candidate_work,
-                &previous_hash,
-                &self.tip_chain_work,
-                &self.tip_hash,
-            ),
-            crate::consensus::fork_choice::ChainChoice::A
+        if !crate::consensus::fork_choice::candidate_supersedes_tip(
+            &candidate_work,
+            &previous_hash,
+            &self.tip_chain_work,
+            &self.tip_hash,
+            self.tip_height,
         ) {
             return Err(MdbxContextError::Consensus(ConsensusError::BadParentHash).into());
         }

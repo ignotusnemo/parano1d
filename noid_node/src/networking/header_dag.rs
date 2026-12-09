@@ -10,7 +10,7 @@ use noid_chain::{
     add_work,
     block_header::{block_id, BlockHeader},
     block_work,
-    consensus::fork_choice::{choose_chain_by_work, ChainChoice},
+    consensus::fork_choice::{candidate_supersedes_tip, choose_chain_by_work, ChainChoice},
 };
 use noid_p2p::header_protocol::HeaderInventoryRecord;
 use thiserror::Error;
@@ -81,6 +81,7 @@ pub enum HeaderDagError {
 pub struct HeaderDag {
     finalized: ChainPoint,
     finalized_work: Hash32,
+    canonical_tip: ChainPoint,
     best: ChainPoint,
     best_work: Hash32,
     nodes: HashMap<Hash32, ValidatedHeader>,
@@ -96,6 +97,7 @@ impl HeaderDag {
         Self {
             finalized,
             finalized_work,
+            canonical_tip: finalized,
             best: finalized,
             best_work: finalized_work,
             nodes: HashMap::new(),
@@ -118,6 +120,23 @@ impl HeaderDag {
 
     pub const fn best_work(&self) -> Hash32 {
         self.best_work
+    }
+
+    /// Record the tip whose proof and State have been accepted by storage.
+    pub fn set_canonical_tip(&mut self, tip: ChainPoint) -> Result<(), HeaderDagError> {
+        let work = self.cumulative_work(tip)?;
+        self.canonical_tip = tip;
+        if !candidate_supersedes_tip(
+            &self.best_work,
+            &self.best.hash,
+            &work,
+            &tip.hash,
+            tip.height,
+        ) {
+            self.best = tip;
+            self.best_work = work;
+        }
+        Ok(())
     }
 
     pub fn len(&self) -> usize {
@@ -304,15 +323,23 @@ impl HeaderDag {
         let candidate_point = candidate.point();
         let candidate_work = candidate.cumulative_work;
         self.nodes.insert(candidate.hash, candidate);
-        if matches!(
+        let wins = if self.best == self.canonical_tip {
+            candidate_supersedes_tip(
+                &candidate_work,
+                &candidate_point.hash,
+                &self.best_work,
+                &self.best.hash,
+                self.best.height,
+            )
+        } else {
             choose_chain_by_work(
                 &candidate_work,
                 &candidate_point.hash,
                 &self.best_work,
                 &self.best.hash,
-            ),
-            ChainChoice::A
-        ) {
+            ) == ChainChoice::A
+        };
+        if wins {
             self.best = candidate_point;
             self.best_work = candidate_work;
             Ok(HeaderDagUpdate::NewBest {
@@ -333,6 +360,7 @@ impl HeaderDag {
     ) -> Result<bool, HeaderDagError> {
         let mut protected = HashSet::new();
         self.collect_ancestry_hashes(self.best, &mut protected)?;
+        self.collect_ancestry_hashes(self.canonical_tip, &mut protected)?;
         self.collect_ancestry_hashes(candidate_parent, &mut protected)?;
 
         let parent_hashes = self
@@ -506,6 +534,9 @@ impl HeaderDag {
         self.inventories.retain(|hash, _| keep.contains(hash));
         self.finalized = finalized;
         self.finalized_work = finalized_work;
+        if !keep.contains(&self.canonical_tip.hash) {
+            self.canonical_tip = finalized;
+        }
         if self.best.height <= finalized.height {
             self.best = finalized;
             self.best_work = finalized_work;
@@ -609,6 +640,46 @@ mod tests {
             HeaderDagUpdate::NewBest { best, .. } if best == b.point()
         ));
         assert_eq!(dag.best_tip(), b.point());
+    }
+
+    #[cfg(feature = "isolated-proof-hash-fork-testnet")]
+    #[test]
+    fn active_tip_survives_equal_work_and_yields_to_a_heavier_branch() {
+        let height = noid_chain::consensus::params::PROOF_HASH_ACTIVATION_HEIGHT.unwrap();
+        let mut parent = genesis_header();
+        parent.height = height - 1;
+        let base_work = [1; 32];
+        let base = ChainPoint::new(parent.height, block_id(&parent));
+        let mut dag = HeaderDag::new(base, base_work, 16);
+        let left = child(parent, base_work, 1);
+        let right = child(parent, base_work, 2);
+        assert_eq!(left.cumulative_work, right.cumulative_work);
+        let (first, competitor) = if left.hash > right.hash {
+            (left, right)
+        } else {
+            (right, left)
+        };
+
+        dag.insert(first).unwrap();
+        // Header-only candidates still have a total ordering.
+        dag.insert(competitor).unwrap();
+        assert_eq!(dag.best_tip(), competitor.point());
+
+        dag.set_canonical_tip(first.point()).unwrap();
+        assert_eq!(dag.best_tip(), first.point());
+
+        let mut dag = HeaderDag::new(base, base_work, 16);
+        dag.insert(first).unwrap();
+        dag.set_canonical_tip(first.point()).unwrap();
+        assert_eq!(dag.insert(competitor).unwrap(), HeaderDagUpdate::Added);
+        assert_eq!(dag.best_tip(), first.point());
+
+        let heavier = child(competitor.header, competitor.cumulative_work, 3);
+        assert!(matches!(
+            dag.insert(heavier).unwrap(),
+            HeaderDagUpdate::NewBest { previous, best }
+                if previous == first.point() && best == heavier.point()
+        ));
     }
 
     #[test]

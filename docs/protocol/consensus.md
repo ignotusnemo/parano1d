@@ -41,9 +41,10 @@ accepted from block bytes and proof of work alone.
 Every valid header contributes work derived from its target. The canonical
 chain is the candidate with the greatest cumulative work.
 
-If two candidates have equal cumulative work, the chain with the
-lexicographically smaller tip block hash wins. The tie-break is deterministic;
-arrival order and peer identity have no role.
+Before the proof-hash activation, equal cumulative work is resolved by the
+lexicographically smaller tip block hash. Starting with an active proof-hash
+tip, a node keeps it at equal work and switches when a competing chain has
+strictly more cumulative work.
 
 ## Hard finality
 

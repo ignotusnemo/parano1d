@@ -190,8 +190,8 @@ measurement scope. Record the complete path and its hardware conditions.
 ASERT adjusts the Poseidon2b target against the complete interval between
 accepted blocks. Proof preparation, nonce search and propagation share that
 30-second mean target.
-The chain with the greatest cumulative valid work wins; an equal-work tie uses
-the canonical block-hash tie-break.
+The chain with the greatest cumulative valid work wins. The active
+[fork-choice rules](../protocol/consensus.md#fork-choice) resolve equal work.
 
 The gross reward follows the [fixed height schedule](../protocol/economics.md#issuance), starting at
 16 NOID gross and advancing every 1,051,200 blocks. The mining RPC reports the
