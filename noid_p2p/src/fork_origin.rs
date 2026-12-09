@@ -13,13 +13,17 @@ use crate::{
 use async_trait::async_trait;
 use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use libp2p::{request_response, PeerId, StreamProtocol};
-use std::{collections::HashMap, io, path::PathBuf, sync::Arc};
-use tokio::sync::{mpsc, oneshot, Semaphore};
+use std::{collections::HashMap, io, path::PathBuf, sync::Arc, time::Duration};
+use tokio::{
+    sync::{mpsc, oneshot, Semaphore},
+    time::{error::Elapsed, timeout},
+};
 
 pub const MAX_ORIGIN_BYTES: usize =
     noid_chain::consensus::wire_limits::MAX_V2_FORK_ORIGIN_TRANSPORT_BYTES;
 const MAGIC: &[u8; 8] = b"O1ORGET1";
 const MAX_PENDING: usize = 4;
+const RESPONSE_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
 pub struct ForkOriginResponse {
@@ -66,6 +70,33 @@ async fn read_key<T: AsyncRead + Unpin>(io: &mut T) -> io::Result<[u8; 32]> {
     Ok(prefix[8..].try_into().unwrap())
 }
 
+fn response_idle(_: Elapsed) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        "fork-origin response stopped progressing",
+    )
+}
+
+async fn read_response_payload<T: AsyncRead + Unpin>(
+    io: &mut T,
+    mut remaining: &mut [u8],
+    idle_timeout: Duration,
+) -> io::Result<()> {
+    while !remaining.is_empty() {
+        let received = timeout(idle_timeout, io.read(remaining))
+            .await
+            .map_err(response_idle)??;
+        if received == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "incomplete fork-origin response",
+            ));
+        }
+        remaining = &mut remaining[received..];
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl request_response::Codec for ForkOriginCodec {
     type Protocol = StreamProtocol;
@@ -95,6 +126,9 @@ impl request_response::Codec for ForkOriginCodec {
         }
         let mut response = ForkOriginResponse::unavailable(request);
         if length > 0 {
+            // Wait for payload progress before reserving shared capacity.
+            let mut first = [0];
+            read_response_payload(io, &mut first, RESPONSE_IDLE_TIMEOUT).await?;
             let permit = process_global_inbound_budget()
                 .acquire_many_owned(length as u32)
                 .await
@@ -104,11 +138,14 @@ impl request_response::Codec for ForkOriginCodec {
                 .try_reserve_exact(length)
                 .map_err(|_| invalid("fork-origin allocation"))?;
             bytes.resize(length, 0);
-            io.read_exact(&mut bytes).await?;
+            bytes[0] = first[0];
+            read_response_payload(io, &mut bytes[1..], RESPONSE_IDLE_TIMEOUT).await?;
             response.bytes = Some(bytes);
             response._inbound = Some(Arc::new(permit));
         }
-        eof(io).await?;
+        timeout(RESPONSE_IDLE_TIMEOUT, eof(io))
+            .await
+            .map_err(response_idle)??;
         Ok(response)
     }
     async fn write_request<T: AsyncWrite + Unpin + Send>(
@@ -404,7 +441,7 @@ fn read_certificate(mut file: std::fs::File, length: usize) -> io::Result<Vec<u8
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::io::Cursor;
+    use futures::{io::Cursor, stream, TryStreamExt};
     use libp2p::request_response::Codec;
 
     fn unified_fixture() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
@@ -425,6 +462,23 @@ mod tests {
         )
         .unwrap();
         (carrier.to_bytes().unwrap(), auth, predecessor)
+    }
+
+    #[tokio::test]
+    async fn payload_reads_accept_multiple_chunks_and_time_out_when_idle() {
+        let chunks = stream::iter([Ok([1]), Ok([2])]);
+        let mut reader = chunks.into_async_read();
+        let mut bytes = [0; 2];
+        read_response_payload(&mut reader, &mut bytes, Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(bytes, [1, 2]);
+
+        let mut reader = stream::pending::<io::Result<[u8; 1]>>().into_async_read();
+        let error = read_response_payload(&mut reader, &mut bytes, Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     }
 
     #[tokio::test]
