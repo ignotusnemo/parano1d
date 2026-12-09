@@ -19,12 +19,154 @@ mod compression;
 pub const TERMINAL_VERSION: u8 = noid_chain::history_step::HISTORY_STEP_TERMINAL_V2_VERSION;
 const PREFIX: usize = 42;
 
+#[cfg(feature = "research-binary-hash")]
+mod packed {
+    use super::*;
+    use crate::acceptance::history_step::{
+        decode_packed_state_with_paths, encode_packed_state_with_paths,
+        packed_state_with_paths_max_bytes, PackedStateWithPaths,
+    };
+    use noid_ivc_core::compiled_state::{blake3_compression::proof::Circuit, CompiledState};
+
+    pub(in super::super) const SEPARATE: u8 = 1;
+    pub(in super::super) const SHARED: u8 = 2;
+    const HEADER: usize = 5;
+
+    pub(in super::super) fn packed_payload_bounds(
+        runtime: &Runtime,
+        state: &CompiledState<'_>,
+        circuit: &Circuit,
+    ) -> Result<(usize, usize, usize), V2Error> {
+        let config = runtime.bank.config();
+        if config.active_classes() != [Class::Native] {
+            return Err(V2Error::Runtime);
+        }
+        let region = canonical_joint_c1_region_sidecar_len(
+            runtime.parts.parent_vk(),
+            runtime.parts.block_vk(Class::Native),
+            config.class(Class::Native).outer_m(),
+        )?;
+        let state = if runtime.parts.parent_vk().pcs().is_none() {
+            crate::acceptance::history_step::wire::compiled::shared::max_bytes(state, circuit)?
+        } else {
+            packed_state_with_paths_max_bytes(state, &circuit.params(), circuit.matrix().k_log)?
+        };
+        let total = HEADER
+            .checked_add(state)
+            .and_then(|bytes| bytes.checked_add(region))
+            .ok_or(V2Error::Io)?;
+        Ok((state, region, total))
+    }
+
+    pub fn packed_block_payload_max_bytes(
+        runtime: &Runtime,
+        state: &CompiledState<'_>,
+        circuit: &Circuit,
+    ) -> Result<usize, V2Error> {
+        packed_payload_bounds(runtime, state, circuit).map(|(_, _, total)| total)
+    }
+
+    pub fn encode_packed_block_payload(
+        runtime: &Runtime,
+        state: &CompiledState<'_>,
+        circuit: &Circuit,
+        packet: &PackedStateWithPaths,
+        region: &[u8],
+    ) -> Result<Vec<u8>, V2Error> {
+        let (state_bound, region_len, _) = packed_payload_bounds(runtime, state, circuit)?;
+        if region.len() != region_len {
+            return Err(V2Error::Io);
+        }
+        if runtime.parts.parent_vk().pcs().is_none() {
+            return Err(V2Error::Runtime);
+        }
+        let state = encode_packed_state_with_paths(
+            state,
+            &circuit.params(),
+            circuit.matrix().k_log,
+            packet,
+        )?;
+        if state.len() > state_bound {
+            return Err(V2Error::Io);
+        }
+        encode_packed_payload(SEPARATE, &state, region)
+    }
+
+    pub fn decode_packed_block_payload(
+        runtime: &Runtime,
+        state: &CompiledState<'_>,
+        circuit: &Circuit,
+        bytes: &[u8],
+    ) -> Result<(PackedStateWithPaths, Vec<u8>), V2Error> {
+        if runtime.parts.parent_vk().pcs().is_none() {
+            return Err(V2Error::Runtime);
+        }
+        let bounds = packed_payload_bounds(runtime, state, circuit)?;
+        decode_packed_payload(SEPARATE, bytes, bounds, |bytes| {
+            Ok(decode_packed_state_with_paths(
+                state,
+                &circuit.params(),
+                circuit.matrix().k_log,
+                bytes,
+            )?)
+        })
+    }
+
+    pub(in super::super) fn encode_packed_payload(
+        version: u8,
+        state: &[u8],
+        region: &[u8],
+    ) -> Result<Vec<u8>, V2Error> {
+        let len = u32::try_from(state.len()).map_err(|_| V2Error::Io)?;
+        let mut bytes = Vec::with_capacity(HEADER + state.len() + region.len());
+        bytes.push(version);
+        bytes.extend_from_slice(&len.to_le_bytes());
+        bytes.extend_from_slice(state);
+        bytes.extend_from_slice(region);
+        Ok(compression::pack(&bytes)
+            .map_err(|_| V2Error::Io)?
+            .unwrap_or(bytes))
+    }
+
+    pub(in super::super) fn decode_packed_payload<T>(
+        version: u8,
+        bytes: &[u8],
+        (state_bound, region_len, max_bytes): (usize, usize, usize),
+        decode_state: impl FnOnce(&[u8]) -> Result<T, V2Error>,
+    ) -> Result<(T, Vec<u8>), V2Error> {
+        let payload = compression::unpack(bytes, max_bytes).map_err(|_| V2Error::Io)?;
+        let mut reader = Reader::new(&payload);
+        if reader.take(1)? != [version] {
+            return Err(V2Error::Io);
+        }
+        let state_len =
+            u32::from_le_bytes(reader.take(4)?.try_into().map_err(|_| V2Error::Io)?) as usize;
+        if state_len > state_bound {
+            return Err(V2Error::Io);
+        }
+        let packet = decode_state(reader.take(state_len)?)?;
+        let region = reader.take(region_len)?.to_vec();
+        reader.finish()?;
+        Ok((packet, region))
+    }
+}
+
+#[cfg(feature = "research-binary-hash")]
+pub(super) use packed::{
+    decode_packed_payload, encode_packed_payload, packed_payload_bounds, SHARED,
+};
+
+#[cfg(feature = "research-binary-hash")]
+pub use packed::{
+    decode_packed_block_payload, encode_packed_block_payload, packed_block_payload_max_bytes,
+};
+
 pub fn terminal_max_bytes(runtime: &Runtime, class: Class) -> Result<usize, V2Error> {
     runtime.bank.config().class_position(class)?;
     let config = runtime.bank.config().class(class);
     Ok(PREFIX
         + 32
-        + IO_LEN * 16
+        + runtime.bank.config().io_len() * 16
         + field_proof_len(config.shape(), &config.pcs_params())?
         + canonical_joint_c1_region_sidecar_len(
             &runtime.parts.parent_vk,
@@ -53,7 +195,7 @@ pub fn encode_terminal(runtime: &Runtime, terminal: &Terminal) -> Result<Vec<u8>
     out.extend_from_slice(&parsed.accumulator.tip_semantic_id);
     out.push(class.wire_id());
     out.extend_from_slice(&terminal.proof.commitment.root);
-    encode_f128_vec(&mut out, &terminal.proof.io, IO_LEN)?;
+    encode_f128_vec(&mut out, &terminal.proof.io, runtime.bank.config().io_len())?;
     encode_field_proof(
         &mut out,
         &terminal.proof.field,
@@ -105,7 +247,7 @@ pub fn decode_terminal(runtime: &Runtime, bytes: &[u8]) -> Result<Terminal, V2Er
     )
     .map_err(|_| V2Error::Io)?;
     let mut reader = Reader::new(&payload);
-    let io = decode_f128_vec(&mut reader, IO_LEN)?;
+    let io = decode_f128_vec(&mut reader, runtime.bank.config().io_len())?;
     // Reject a forged origin or metadata before proof allocations and PCS work.
     let parsed = runtime.bank.parse(&io)?;
     parsed.origin.check(&runtime.bank)?;

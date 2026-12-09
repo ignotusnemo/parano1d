@@ -15,6 +15,7 @@ pub struct Bank {
     digest: [u8; 32],
     parent_digest: [u8; 32],
     block_digests: [[u8; 32]; 3],
+    packed: bool,
 }
 impl Bank {
     pub fn pin(mut matrices: [[u8; 32]; 3], parts: &RuntimeParts) -> Self {
@@ -89,10 +90,56 @@ impl Bank {
             digest,
             parent_digest,
             block_digests,
+            packed: false,
         }
     }
     pub fn config(&self) -> Config {
         self.config
+    }
+
+    #[cfg(feature = "research-binary-hash")]
+    pub fn pin_packed(
+        parts: &RuntimeParts,
+        source: &noid_ivc_core::compiled_state::CompiledState<'_>,
+        circuit: &noid_ivc_core::compiled_state::blake3_compression::proof::Circuit,
+    ) -> Result<Self, V2Error> {
+        use noid_ivc_core::{
+            compiled_state::{proof, SourceBinding},
+            pcs::PcsProfile,
+        };
+        let state_params = proof::params(source);
+        if !cfg!(feature = "research-wide-state")
+            || parts.config.active_classes() != [Class::Native]
+            || parts.config.class(Class::Native).outer_m() != 25
+            || source.layout().original_log != parts.config.class(Class::Native).outer_m()
+            || source.source_binding() != SourceBinding::Digest
+            || state_params.profile != PcsProfile::BinaryHash
+        {
+            return Err(V2Error::Runtime);
+        }
+        if parts.parent_vk().pcs().is_none() {
+            crate::acceptance::trace::compiled_state::binary_sidecar::shared::occupied_end(
+                source, circuit,
+            )
+            .map_err(|_| V2Error::Layout)?;
+        }
+        let matrix = source.matrix().statement_digest();
+        let identity = source.source_identity();
+        let mut bank = Self::pin([[0; 32], [0; 32], matrix], parts);
+        bank.digest = poseidon2b_hash_byte_slices(
+            b"NOID/HISTORY-STEP/PACKED-NATIVE-BANK/V1",
+            &[
+                &bank.digest,
+                &identity,
+                &pcs_params_statement_bytes(&state_params),
+                &circuit.matrix().statement_digest(),
+                &pcs_params_statement_bytes(&circuit.params()),
+                &(circuit.output() as u64).to_le_bytes(),
+            ],
+        );
+        bank.posts[Class::Native.index()] = identity;
+        bank.packed = true;
+        Ok(bank)
     }
     pub const fn digest(&self) -> [u8; 32] {
         self.digest
@@ -138,7 +185,7 @@ impl Bank {
         class: Class,
         end: &ChainAccumulator,
     ) -> Vec<F128> {
-        let mut io = vec![F128::ZERO; IO_LEN];
+        let mut io = vec![F128::ZERO; self.config.io_len()];
         io[BASE] = F128::ONE;
         io[TIP_CLASS] = f128_from_u128(class.wire_id() as u128);
         for (offset, digest) in [(BANK, self.digest), (ORIGIN, origin.request_binding)] {
@@ -155,11 +202,12 @@ impl Bank {
         }
         io[ORIGIN_ID..ORIGIN_ID + 2].copy_from_slice(&digest_lanes(&origin.parent_id).map(flat_of));
         io[ORIGIN_ACC..ORIGIN_ACC + 10].copy_from_slice(&block_acc_lanes(&origin.boundary));
-        io[ACC..ACC + 10].copy_from_slice(&block_acc_lanes(end));
+        io[self.config.accumulator_start()..].copy_from_slice(&block_acc_lanes(end));
         io
     }
     pub(super) fn parse(&self, io: &[F128]) -> Result<ParsedIo, V2Error> {
-        if io.len() != IO_LEN || io[BANK..BANK + 2] != flat_digest_lanes(&self.digest) {
+        if io.len() != self.config.io_len() || io[BANK..BANK + 2] != flat_digest_lanes(&self.digest)
+        {
             return Err(V2Error::Io);
         }
         for class in Class::ALL {
@@ -187,7 +235,7 @@ impl Bank {
         };
         let mut claims = [None, None, None];
         for class in Class::ALL {
-            let lane = Lane::for_class(class);
+            let lane = Lane::for_class(self.config, class);
             if !self.config.is_active(class)
                 && io[lane.point..=lane.live]
                     .iter()
@@ -217,7 +265,7 @@ impl Bank {
             next_bank: self.digest,
         };
         origin.check(self)?;
-        let accumulator = accumulator_from_flat(&io[ACC..ACC + 10])?;
+        let accumulator = accumulator_from_flat(&io[self.config.accumulator_start()..])?;
         if accumulator.height < self.config.activation_height()
             || base != (accumulator.height == self.config.activation_height())
         {
@@ -412,10 +460,23 @@ impl VerifiedOrigin {
         if old.class(Class::Small).authorization_version() != noid_tx::OwnerAuthorizationVersion::V4
             || new.class(Class::Small).authorization_version()
                 != noid_tx::OwnerAuthorizationVersion::V5
-            || old.with_proof_hash_update(height)? != new
+            || previous.bank().packed
             || parent_header.height.checked_add(1) != Some(height)
             || parent_header.height < old.activation_height()
         {
+            return Err(V2Error::Boundary);
+        }
+        let expected = if next.packed {
+            #[cfg(feature = "research-wide-state")]
+            {
+                old.with_packed_native_update(height, new.class(Class::Native))?
+            }
+            #[cfg(not(feature = "research-wide-state"))]
+            return Err(V2Error::Boundary);
+        } else {
+            old.with_proof_hash_update(height)?
+        };
+        if expected != new {
             return Err(V2Error::Boundary);
         }
         noid_chain::consensus::pow::validate_pow(parent_header).map_err(|_| V2Error::Origin)?;
@@ -476,12 +537,13 @@ impl VerifiedOrigin {
 }
 
 pub(super) fn install_claim(
+    config: Config,
     class: Class,
     io: &mut [F128],
     claim: &C1MatrixAccClaim,
 ) -> Result<(), V2Error> {
-    let lane = Lane::for_class(class);
-    if io.len() != IO_LEN || claim.point.len() != lane.point_len() {
+    let lane = Lane::for_class(config, class);
+    if io.len() != config.io_len() || claim.point.len() != lane.point_len() {
         return Err(V2Error::Io);
     }
     for (lanes, point) in io[lane.point..lane.value]

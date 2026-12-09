@@ -820,36 +820,27 @@ fn build_auth_pcs_meta_region_draft(
     }
 
     // Canonical ghost initialization for both metadata walks.
-    let mut meta_cols: Vec<Vec<F128>> = (0..N_META_COMMITTED)
-        .map(|_| vec![F128::ZERO; meta_p])
-        .collect();
-    let mut meta_s0: [Vec<F128>; STATE_SIZE] = std::array::from_fn(|_| vec![F128::ZERO; meta_p]);
-    let mut meta_s_out: [Vec<F128>; STATE_SIZE] = std::array::from_fn(|_| vec![F128::ZERO; meta_p]);
     let (ghost_s0, ghost_out) =
         noid_ivc_core::deep_chain::source_tree::run_perm([F128::ZERO; STATE_SIZE]);
-    for slot in 0..meta_p {
-        for j in 0..STATE_SIZE {
-            meta_s0[j][slot] = ghost_s0[j];
-            meta_s_out[j][slot] = ghost_out[j];
-            meta_cols[C0 + j][slot] = ghost_out[j];
-        }
-    }
+    let mut meta_cols: Vec<Vec<F128>> = (0..N_META_COMMITTED)
+        .map(|column| {
+            let value = if (C0..C0 + STATE_SIZE).contains(&column) {
+                ghost_out[column - C0]
+            } else {
+                F128::ZERO
+            };
+            vec![value; meta_p]
+        })
+        .collect();
+    let mut meta_s0 = std::array::from_fn(|lane| vec![ghost_s0[lane]; meta_p]);
+    let mut meta_s_out = std::array::from_fn(|lane| vec![ghost_out[lane]; meta_p]);
 
     let meta_b_slots = meta_b.as_ref().map_or(0, |layout| layout.slots);
-    let mut cb_meta_b: Vec<Vec<F128>> = (0..9).map(|_| vec![F128::ZERO; meta_b_slots]).collect();
-    let mut s0_meta_b: [Vec<F128>; STATE_SIZE] =
-        std::array::from_fn(|_| vec![F128::ZERO; meta_b_slots]);
-    let mut sout_meta_b: [Vec<F128>; STATE_SIZE] =
-        std::array::from_fn(|_| vec![F128::ZERO; meta_b_slots]);
-    let (ghost_b_s0, ghost_b_out) =
-        noid_ivc_core::deep_chain::source_tree::run_perm([F128::ZERO; STATE_SIZE]);
-    for slot in 0..meta_b_slots {
-        for j in 0..STATE_SIZE {
-            s0_meta_b[j][slot] = ghost_b_s0[j];
-            sout_meta_b[j][slot] = ghost_b_out[j];
-            cb_meta_b[j][slot] = ghost_b_out[j];
-        }
-    }
+    let mut cb_meta_b: Vec<Vec<F128>> = (0..9)
+        .map(|column| vec![ghost_out.get(column).copied().unwrap_or(F128::ZERO); meta_b_slots])
+        .collect();
+    let mut s0_meta_b = std::array::from_fn(|lane| vec![ghost_s0[lane]; meta_b_slots]);
+    let mut sout_meta_b = std::array::from_fn(|lane| vec![ghost_out[lane]; meta_b_slots]);
 
     if let Some(overflow) = wallet_overflow {
         let overflow_a = &overflow.wallet_a;
@@ -964,6 +955,8 @@ fn build_auth_pcs_meta_region_draft(
         let bases = paired_bases.expect("paired meta-B bases");
         let layout = meta_b.as_ref().expect("paired carrier needs meta-B");
         let iv = iv_flat_of_tag(TAG_EXSTNOD);
+        let ghost = super::paired_merkle_update::PairedMerkleUpdateWitness::canonical_ghost();
+        let mut ghost_columns = [None, None];
         for blk in 0..k {
             for family in 0..2 {
                 let cap = caps[family];
@@ -971,16 +964,21 @@ fn build_auth_pcs_meta_region_draft(
                 let hi = ((blk + 1) * cap).min(partitions[family].len());
                 let family_slots = cap * PAIRED_UPDATE_STRIDE;
                 let family_w_log = family_slots.next_power_of_two().trailing_zeros() as usize;
-                let columns = build_paired_merkle_update_columns(
-                    &partitions[family][lo..hi],
-                    iv,
-                    family_w_log,
-                );
+                let updates = &partitions[family][lo..hi];
+                let live_columns;
+                let columns = if updates.iter().all(|update| update == &ghost) {
+                    &*ghost_columns[family].get_or_insert_with(|| {
+                        build_paired_merkle_update_columns(&[], iv, family_w_log)
+                    })
+                } else {
+                    live_columns = build_paired_merkle_update_columns(updates, iv, family_w_log);
+                    &live_columns
+                };
                 place_paired_merkle_updates(
                     &mut cb_meta_b,
                     &mut s0_meta_b,
                     &mut sout_meta_b,
-                    &columns,
+                    columns,
                     blk * layout.block_slots + bases[family],
                     family_slots,
                 );
@@ -1104,27 +1102,36 @@ fn build_auth_pcs_meta_region_draft(
     // allocates builder wires; its position relative to the monolith is fixed.
     if let Some(sp) = spine {
         let n_inst = sp.instances.len();
+        let ghost = SpineInstanceFlat::ghost();
+        let mut previous_spine: Option<(
+            &SpineInstanceFlat,
+            Option<&SpineContractInstanceFlat>,
+            _,
+        )> = None;
         for blk in 0..k {
             for i in 0..spine_cap {
                 let g = blk * spine_cap + i;
-                let inst_flat = sp
-                    .instances
-                    .get(g)
-                    .map(|inst| inst.flat.clone())
-                    .unwrap_or_else(SpineInstanceFlat::ghost);
-                let contract = sp
-                    .instances
-                    .get(g)
-                    .and_then(|instance| instance.contract.as_ref());
-                let icols = if objects {
-                    build_spine_instance_columns_with_contract(
-                        &inst_flat,
-                        contract.map(|contract| &contract.flat),
-                    )
-                } else {
-                    assert!(contract.is_none(), "legacy spine has no object opening");
-                    build_spine_instance_columns(&inst_flat)
-                };
+                let instance = sp.instances.get(g);
+                let inst_flat = instance.map_or(&ghost, |instance| &instance.flat);
+                let contract = instance.and_then(|instance| instance.contract.as_ref());
+                let contract_flat = contract.map(|contract| &contract.flat);
+                let unchanged =
+                    previous_spine
+                        .as_ref()
+                        .is_some_and(|(previous, previous_contract, _)| {
+                            previous.leaves == inst_flat.leaves
+                                && *previous_contract == contract_flat
+                        });
+                if !unchanged {
+                    let columns = if objects {
+                        build_spine_instance_columns_with_contract(inst_flat, contract_flat)
+                    } else {
+                        assert!(contract.is_none(), "legacy spine has no object opening");
+                        build_spine_instance_columns(inst_flat)
+                    };
+                    previous_spine = Some((inst_flat, contract_flat, columns));
+                }
+                let icols = &previous_spine.as_ref().expect("prepared spine").2;
                 let tree_abs =
                     spine_meta_base + blk * spine_per_tx + spine_tree_base + i * SPINE_TREE_SLOTS;
                 let wrap_abs =
@@ -1464,15 +1471,54 @@ fn alloc_selected_column_slice(
     b: &mut FieldR1csBuilder,
     column: &[F128],
     w_log: usize,
+    repeated_padding: Option<(usize, usize)>,
+    constant_tail: Option<(usize, usize, F128)>,
 ) -> WitnessSlice {
     let len = 1usize << w_log;
     assert_eq!(column.len(), len, "selected committed column length");
-    while b.num_wires() % len != 0 {
-        b.alloc_f128(F128::ZERO);
-    }
+    b.alloc_zero_padding_run(b.num_wires().next_multiple_of(len) - b.num_wires());
     let index = b.num_wires() / len;
-    for &value in column {
-        b.alloc_f128(value);
+    if repeated_padding.is_none() {
+        if let Some((tile_log, active, fixed)) = constant_tail {
+            let tiles = column.chunks_exact(1usize << tile_log);
+            assert!(
+                tiles.remainder().is_empty(),
+                "canonical Wallet-A tile width"
+            );
+            for tile in tiles {
+                let (fields, tail) = tile.split_at(active);
+                assert!(
+                    tail.iter().all(|&value| value == fixed),
+                    "canonical Wallet-A constant padding drift"
+                );
+                b.alloc_f128_slice(fields);
+                b.alloc_constant_run(fixed, tail.len());
+            }
+        } else {
+            b.alloc_f128_slice(column);
+        }
+        return WitnessSlice {
+            log2_len: w_log,
+            index,
+        };
+    }
+    for (slot, &value) in column.iter().enumerate() {
+        if let Some(source) = padding_source(repeated_padding, slot) {
+            assert!(
+                value == column[source],
+                "canonical authorization padding drift"
+            );
+            let source = noid_ivc_core::field_circuit::Wire((index * len + source) as u32);
+            b.alloc_copy_f128(source);
+        } else if let Some((tile_log, active, fixed)) =
+            constant_tail.filter(|(tile_log, active, _)| slot & ((1 << tile_log) - 1) >= *active)
+        {
+            debug_assert!(active <= 1 << tile_log);
+            assert_eq!(value, fixed, "canonical Wallet-A constant padding drift");
+            b.alloc_constant_f128(fixed);
+        } else {
+            b.alloc_f128(value);
+        }
     }
     WitnessSlice {
         log2_len: w_log,
@@ -1484,23 +1530,86 @@ fn alloc_selected_boolean_column_slice(
     b: &mut FieldR1csBuilder,
     column: &[F128],
     w_log: usize,
+    repeated_padding: Option<(usize, usize)>,
 ) -> WitnessSlice {
     let len = 1usize << w_log;
     assert_eq!(column.len(), len, "selected boolean column length");
-    while b.num_wires() % len != 0 {
-        b.alloc_f128(F128::ZERO);
-    }
+    b.alloc_zero_padding_run(b.num_wires().next_multiple_of(len) - b.num_wires());
     let index = b.num_wires() / len;
+    if repeated_padding.is_none() {
+        b.alloc_boolean_slice(column);
+        return WitnessSlice {
+            log2_len: w_log,
+            index,
+        };
+    }
     for (slot, &value) in column.iter().enumerate() {
         assert!(
             value == F128::ZERO || value == F128::ONE,
             "selected boolean column slot {slot}"
         );
-        b.alloc_bool(value == F128::ONE);
+        if let Some(source) = padding_source(repeated_padding, slot) {
+            assert!(
+                value == column[source],
+                "canonical authorization Boolean padding drift"
+            );
+            let source = noid_ivc_core::field_circuit::Wire((index * len + source) as u32);
+            b.alloc_copy_f128(source);
+        } else {
+            b.alloc_bool(value == F128::ONE);
+        }
     }
     WitnessSlice {
         log2_len: w_log,
         index,
+    }
+}
+
+fn padding_source(repeated: Option<(usize, usize)>, slot: usize) -> Option<usize> {
+    let (first_tile, tile_log) = repeated?;
+    let tile = slot >> tile_log;
+    (tile > first_tile).then_some((first_tile << tile_log) + (slot & ((1 << tile_log) - 1)))
+}
+
+#[cfg(test)]
+#[test]
+fn repeated_authorization_padding_uses_checked_copy_rows() {
+    let mut b = FieldR1csBuilder::new();
+    let mut column: Vec<_> = (0..256).map(|i| F128::new(i as u64 + 7, 17)).collect();
+    let (prefix, tail) = column.split_at_mut(192);
+    tail.copy_from_slice(&prefix[128..192]);
+    let slice = alloc_selected_column_slice(&mut b, &column, 8, Some((2, 6)), None);
+    let (matrix, mut witness) = b.build();
+    assert!(matrix.satisfies(&witness));
+    assert_eq!(&witness[slice.start()..slice.start() + 256], column);
+    for slot in 192..256 {
+        assert_eq!(padding_source(Some((2, 6)), slot), Some(128 + slot - 192));
+    }
+    witness[slice.start() + 197] += F128::ONE;
+    assert!(!matrix.satisfies(&witness));
+    assert_eq!(padding_source(None, 197), None);
+    assert_eq!(padding_source(Some((2, 6)), 191), None);
+}
+
+#[cfg(test)]
+#[test]
+fn wallet_constant_padding_is_bound_in_the_original_relation() {
+    let fixed = F128::new(0x8910, 0x1523);
+    let mut column: Vec<_> = (0..256).map(|i| F128::new(i as u64 + 9, 17)).collect();
+    for tile in 0..4 {
+        column[tile * 64 + 53..(tile + 1) * 64].fill(fixed);
+    }
+    let (prefix, tail) = column.split_at_mut(192);
+    tail.copy_from_slice(&prefix[128..192]);
+    let mut b = FieldR1csBuilder::new();
+    let slice = alloc_selected_column_slice(&mut b, &column, 8, Some((2, 6)), Some((6, 53, fixed)));
+    let (matrix, witness) = b.build();
+    assert!(matrix.satisfies(&witness));
+    assert_eq!(&witness[slice.start()..slice.start() + 256], column);
+    for slot in [53, 63, 117, 181, 245, 255] {
+        let mut bad = witness.clone();
+        bad[slice.start() + slot] += F128::ONE;
+        assert!(!matrix.satisfies(&bad));
     }
 }
 
@@ -1509,13 +1618,14 @@ fn alloc_selected_columns<const N: usize>(
     columns: &[Vec<F128>],
     w_log: usize,
     boolean_column: Option<usize>,
+    repeated_padding: Option<(usize, usize)>,
 ) -> [WitnessSlice; N] {
     assert_eq!(columns.len(), N, "selected committed column count");
     std::array::from_fn(|column| {
         if boolean_column == Some(column) {
-            alloc_selected_boolean_column_slice(b, &columns[column], w_log)
+            alloc_selected_boolean_column_slice(b, &columns[column], w_log, repeated_padding)
         } else {
-            alloc_selected_column_slice(b, &columns[column], w_log)
+            alloc_selected_column_slice(b, &columns[column], w_log, repeated_padding, None)
         }
     })
 }
@@ -1636,6 +1746,14 @@ pub(super) fn allocate_selected_zk_auth_pcs_region(
     let mut wallet_a_slices = None;
     let mut meta_a_slices = None;
     let mut meta_b_slices = None;
+    let repeated = |tile_log| {
+        if cfg!(feature = "research-static-auth-padding") && geometry.tier + 2 < geometry.auth_tiles
+        {
+            Some((geometry.tier + 1, tile_log))
+        } else {
+            None
+        }
+    };
     for family in allocation_ledger.order {
         match family {
             SelectedZkRegionFamily::Main => {
@@ -1644,6 +1762,7 @@ pub(super) fn allocate_selected_zk_auth_pcs_region(
                     &main.committed,
                     geometry.main_w_log,
                     None,
+                    repeated(geometry.main_w_log - geometry.tx_log),
                 ));
             }
             SelectedZkRegionFamily::Owner => {
@@ -1652,6 +1771,7 @@ pub(super) fn allocate_selected_zk_auth_pcs_region(
                     &owner.committed,
                     geometry.owner_w_log,
                     None,
+                    repeated(geometry.owner_w_log - geometry.tx_log),
                 ));
             }
             SelectedZkRegionFamily::WalletB => {
@@ -1661,24 +1781,44 @@ pub(super) fn allocate_selected_zk_auth_pcs_region(
                         &wallet_b_columns,
                         geometry.wallet_b_w_log,
                         Some(8),
+                        repeated(geometry.wallet_b_w_log - geometry.tx_log),
                     ),
                 );
             }
             SelectedZkRegionFamily::WalletA => {
-                wallet_a_slices = Some(
+                wallet_a_slices = Some(if cfg!(feature = "research-static-wallet-constants") {
+                    let (_, ghost_output) =
+                        noid_ivc_core::deep_chain::source_tree::run_perm([F128::ZERO; 4]);
+                    std::array::from_fn(|column| {
+                        let fixed = if column < 2 {
+                            F128::ZERO
+                        } else {
+                            ghost_output[column - 2]
+                        };
+                        alloc_selected_column_slice(
+                            b, &wallet_a_columns[column], geometry.wallet_a_w_log,
+                            repeated(geometry.wallet_a_w_log - geometry.tx_log),
+                            Some((crate::acceptance::zk_auth_capsule_schedule::ZK_AUTH_WALLET_A_TILE_LOG,
+                                  crate::acceptance::zk_auth_capsule_schedule::ZK_AUTH_WALLET_A_LIVE_SLOTS,
+                                  fixed)),
+                        )
+                    })
+                } else {
                     alloc_selected_columns::<SELECTED_ZK_REGION_WALLET_A_COLUMNS>(
                         b,
                         &wallet_a_columns,
                         geometry.wallet_a_w_log,
                         None,
-                    ),
-                );
+                        repeated(geometry.wallet_a_w_log - geometry.tx_log),
+                    )
+                });
             }
             SelectedZkRegionFamily::MetaA => {
                 meta_a_slices = Some(alloc_selected_columns::<SELECTED_ZK_REGION_META_A_COLUMNS>(
                     b,
                     &meta_cols,
                     geometry.meta_a_w_log,
+                    None,
                     None,
                 ));
             }
@@ -1688,6 +1828,7 @@ pub(super) fn allocate_selected_zk_auth_pcs_region(
                     &cb_meta_b,
                     geometry.meta_b_w_log,
                     Some(8),
+                    None,
                 ));
             }
         }
@@ -2241,7 +2382,7 @@ pub(crate) fn alloc_column_slice(
 ) -> (WitnessSlice, Vec<LinExpr>) {
     let block = 1usize << log2_len;
     while b.num_wires() % block != 0 {
-        b.alloc_f128(F128::ZERO);
+        b.alloc_zero_padding();
     }
     let index = b.num_wires() / block;
     let wires: Vec<LinExpr> = col
@@ -2249,7 +2390,7 @@ pub(crate) fn alloc_column_slice(
         .map(|&v| LinExpr::from_wire(b.alloc_f128(v)))
         .collect();
     for _ in col.len()..block {
-        b.alloc_f128(F128::ZERO);
+        b.alloc_zero_padding();
     }
     (WitnessSlice { log2_len, index }, wires)
 }
@@ -2271,14 +2412,14 @@ pub(crate) fn alloc_column_slice_values_only(
 ) -> WitnessSlice {
     let block = 1usize << log2_len;
     while b.num_wires() % block != 0 {
-        b.alloc_f128(F128::ZERO);
+        b.alloc_zero_padding();
     }
     let index = b.num_wires() / block;
     for &value in col {
         b.alloc_f128(value);
     }
     for _ in col.len()..block {
-        b.alloc_f128(F128::ZERO);
+        b.alloc_zero_padding();
     }
     WitnessSlice { log2_len, index }
 }
@@ -2296,7 +2437,7 @@ pub(crate) fn alloc_boolean_column_slice(
 ) -> (WitnessSlice, Vec<LinExpr>) {
     let block = 1usize << log2_len;
     while b.num_wires() % block != 0 {
-        b.alloc_f128(F128::ZERO);
+        b.alloc_zero_padding();
     }
     let index = b.num_wires() / block;
     let wires = col
@@ -2311,7 +2452,7 @@ pub(crate) fn alloc_boolean_column_slice(
         })
         .collect::<Vec<_>>();
     for _ in col.len()..block {
-        b.alloc_bool(false);
+        b.alloc_boolean_padding();
     }
     (WitnessSlice { log2_len, index }, wires)
 }
@@ -2326,7 +2467,7 @@ pub(crate) fn alloc_boolean_column_slice_values_only(
 ) -> WitnessSlice {
     let block = 1usize << log2_len;
     while b.num_wires() % block != 0 {
-        b.alloc_f128(F128::ZERO);
+        b.alloc_zero_padding();
     }
     let index = b.num_wires() / block;
     for (slot, &value) in col.iter().enumerate() {
@@ -2337,7 +2478,7 @@ pub(crate) fn alloc_boolean_column_slice_values_only(
         b.alloc_bool(value == F128::ONE);
     }
     for _ in col.len()..block {
-        b.alloc_bool(false);
+        b.alloc_boolean_padding();
     }
     WitnessSlice { log2_len, index }
 }

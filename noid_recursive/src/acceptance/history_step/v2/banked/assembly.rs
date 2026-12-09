@@ -331,6 +331,8 @@ fn finish_assembly(
     let preparations = Preparations { parent, block };
     match matrix {
         None => {
+            let zero_padding_ranges = builder.canonical_zero_ranges();
+            let extension_product_rows = builder.extension_product_rows().to_vec();
             let (matrix, witness) = builder.build();
             let (matrix, witness) =
                 crate::acceptance::expand_empty_field_tail(matrix, witness, config.shape());
@@ -338,6 +340,8 @@ fn finish_assembly(
                 matrix,
                 witness,
                 preparations,
+                zero_padding_ranges,
+                extension_product_rows,
             }))
         }
         Some(matrix) => {

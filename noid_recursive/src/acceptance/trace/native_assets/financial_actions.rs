@@ -11,7 +11,7 @@ use super::super::action_surface::ActionRowTrace;
 use super::super::paged_spend::NativePageContextTrace;
 use super::super::{alloc_block, mul, pin_eq, pin_zero, FieldR1csBuilder, LinExpr, F128};
 use super::actions::{
-    bind_native_type_bitmaps, route_sorted, NativeActionSelectors, NativeTypeBitmapRow,
+    bind_native_type_bitmaps, route_sorted_prefix, NativeActionSelectors, NativeTypeBitmapRow,
 };
 use super::arithmetic::less_than;
 use super::arithmetic::range_check_bits;
@@ -63,6 +63,7 @@ pub fn bind_financial_actions(
         capacity,
         opening_for_root,
         false,
+        false,
     )
 }
 
@@ -73,6 +74,7 @@ pub fn bind_sequential_financial_actions(
     pages: &[NativePageContextTrace],
     headers: &[FinancialNativeHeaderTrace],
     capacity: usize,
+    prune_action_payload: bool,
     opening_for_root: impl FnMut(Address) -> Option<NativeOpening>,
 ) -> Vec<FinancialActionTrace> {
     bind_actions(
@@ -84,6 +86,7 @@ pub fn bind_sequential_financial_actions(
         capacity,
         opening_for_root,
         true,
+        prune_action_payload,
     )
 }
 
@@ -96,6 +99,7 @@ fn bind_actions(
     capacity: usize,
     mut opening_for_root: impl FnMut(Address) -> Option<NativeOpening>,
     sequential: bool,
+    prune_action_payload: bool,
 ) -> Vec<FinancialActionTrace> {
     assert_eq!(actions.len(), 10 * pages.len());
     assert_eq!(actions.len(), selectors.native.len());
@@ -122,7 +126,12 @@ fn bind_actions(
             ]
         })
         .collect();
-    let rows = route_sorted(b, rows, 10, |b, row| {
+    let payload_rows = if prune_action_payload {
+        capacity
+    } else {
+        actions.len().next_power_of_two()
+    };
+    let rows = route_sorted_prefix(b, rows, 10, payload_rows, |b, row| {
         vec![tower(b, &row[1]), tower(b, &row[2]), tower(b, &row[3])]
     });
     for row in &rows[capacity..] {

@@ -137,3 +137,22 @@ pub fn verify_terminal(
         origin: parsed.origin,
     })
 }
+
+/// Verify a terminal relative to an explicitly trusted synthetic boundary.
+/// This entry point supports local matrix-freezing resource measurements.
+#[cfg(feature = "research-capacity-fixtures")]
+pub fn verify_matrix_freezing_terminal(
+    runtime: &Runtime,
+    origin: &Origin,
+    terminal: &Terminal,
+    header: &BlockHeader,
+    epoch_header: &BlockHeader,
+) -> Result<AcceptedTerminal, V2Error> {
+    verify_terminal(
+        runtime,
+        &VerifiedOrigin(origin.clone()),
+        terminal,
+        header,
+        epoch_header,
+    )
+}

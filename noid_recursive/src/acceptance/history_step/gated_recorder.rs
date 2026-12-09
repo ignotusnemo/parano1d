@@ -22,7 +22,7 @@ use noid_poseidon2b::native::permutation::STATE_SIZE;
 
 use super::super::trace::pin_eq;
 
-pub(super) struct BaseSelectableParentRecorder {
+pub(in crate::acceptance) struct BaseSelectableParentRecorder {
     state: [F128; STATE_SIZE],
     buffered: Option<F128>,
     pending: Option<F128>,
@@ -36,7 +36,7 @@ pub(super) struct BaseSelectableParentRecorder {
 }
 
 impl BaseSelectableParentRecorder {
-    pub(super) fn new_c1(domain: &[u8]) -> Self {
+    pub(in crate::acceptance) fn new_c1(domain: &[u8]) -> Self {
         Self::with_profile(domain, fs_c1_lane_iv_flat(), true)
     }
 
@@ -215,7 +215,7 @@ impl BaseSelectableParentRecorder {
         })
     }
 
-    pub(super) fn finish(mut self) -> RecordedChannel {
+    pub(in crate::acceptance) fn finish(mut self) -> RecordedChannel {
         self.close_absorb();
         RecordedChannel {
             ops: self.ops,
@@ -361,6 +361,38 @@ mod tests {
     use super::*;
     use noid_ivc_core::field::F256;
     use noid_ivc_core::field_circuit::FsChannelUnionRecorder;
+
+    #[test]
+    fn selectable_parent_enforces_grind_only_in_the_enabled_branch() {
+        use crate::acceptance::trace::with_pin_gate;
+        use noid_ivc_core::challenger::{Challenger, FsLaneChallenger};
+
+        const DOMAIN: &[u8] = b"packed-parent-grind-test";
+        const GRIND_BITS: u32 = 4;
+        let invalid = (0..)
+            .find(|&nonce| !FsLaneChallenger::new_c1(DOMAIN).verify_pow(nonce, GRIND_BITS))
+            .unwrap();
+        let valid = FsLaneChallenger::new_c1(DOMAIN).grind_pow(GRIND_BITS);
+        let assemble = |enabled, nonce| {
+            let mut builder = FieldR1csBuilder::new();
+            let flag = LinExpr::from_wire(builder.alloc_bool(enabled));
+            let nonce = LinExpr::from_wire(builder.alloc_f128(f128_from_u128(nonce as u128)));
+            let mut channel = BaseSelectableParentRecorder::new_c1(DOMAIN);
+            with_pin_gate(&flag, || {
+                channel.verify_pow(&mut builder, &nonce, GRIND_BITS)
+            });
+            let (matrix, witness) = builder.build();
+            (
+                matrix.structural_statement_digest(),
+                matrix.satisfies(&witness),
+            )
+        };
+        let (origin, origin_satisfied) = assemble(false, invalid);
+        let (descendant, descendant_satisfied) = assemble(true, valid);
+        assert_eq!(origin, descendant);
+        assert!(origin_satisfied && descendant_satisfied);
+        assert!(!assemble(true, invalid).1);
+    }
 
     fn exercise_c1(
         builder: &mut FieldR1csBuilder,

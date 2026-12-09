@@ -199,7 +199,11 @@ fn compressed_deg2_round(
     (t.add(&wire[0]), r)
 }
 
-fn eq_points_c1_trace(b: &mut FieldR1csBuilder, left: &[ExtExpr], right: &[ExtExpr]) -> ExtExpr {
+pub(super) fn eq_points_c1_trace(
+    b: &mut FieldR1csBuilder,
+    left: &[ExtExpr],
+    right: &[ExtExpr],
+) -> ExtExpr {
     assert_eq!(left.len(), right.len());
     left.iter()
         .zip(right)
@@ -208,7 +212,7 @@ fn eq_points_c1_trace(b: &mut FieldR1csBuilder, left: &[ExtExpr], right: &[ExtEx
         })
 }
 
-fn compressed_deg2_round_c1(
+pub(super) fn compressed_deg2_round_c1(
     b: &mut FieldR1csBuilder,
     channel: &mut impl FsChannelOps,
     claim: &ExtExpr,

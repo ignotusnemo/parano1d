@@ -37,7 +37,13 @@ pub mod accepted_claim_hash;
 pub mod action_compaction;
 pub mod action_surface;
 pub mod batch_eval;
+#[cfg(feature = "research-binary-hash")]
+pub mod binary_hash;
 pub mod block_spine;
+#[cfg(feature = "research-typed-state")]
+pub mod compiled_pcs;
+#[cfg(feature = "research-typed-state")]
+pub mod compiled_state;
 pub mod deep_chain;
 pub mod development_allocation;
 pub mod exact_state;
@@ -244,6 +250,21 @@ pub fn mul(b: &mut FieldR1csBuilder, x: &LinExpr, y: &LinExpr) -> LinExpr {
         return y.scale(x.constant);
     }
     LinExpr::from_wire(b.mul(x, y))
+}
+
+/// Select between two expressions with a selector constrained by the caller.
+#[inline]
+pub(in crate::acceptance) fn select_by_bit(
+    b: &mut FieldR1csBuilder,
+    selector: &LinExpr,
+    when_zero: &LinExpr,
+    when_one: &LinExpr,
+) -> LinExpr {
+    let delta = match (selector.constant, selector.terms.as_slice()) {
+        (F128::ZERO, [(wire, F128::ONE)]) => b.switch_delta(Wire(*wire), when_one, when_zero),
+        _ => mul(b, selector, &when_one.add(when_zero)),
+    };
+    when_zero.add(&delta)
 }
 
 #[inline]

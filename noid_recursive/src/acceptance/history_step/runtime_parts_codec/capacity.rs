@@ -1,6 +1,12 @@
 use super::*;
 use crate::acceptance::history_step::v2::{capacity_banked as bank, V2Config, V2Error};
 
+#[cfg(all(
+    feature = "research-capacity-fixtures",
+    feature = "research-binary-hash"
+))]
+mod packed;
+
 const MAGIC: &[u8; 8] = b"O1V21K01";
 const PROOF_HASH_MAGIC: &[u8; 8] = b"O1V5K002";
 
@@ -53,6 +59,13 @@ fn validate_slices(
 
 impl bank::RuntimeParts {
     pub fn encode_compact(&self) -> Result<Vec<u8>, V2Error> {
+        #[cfg(all(
+            feature = "research-capacity-fixtures",
+            feature = "research-binary-hash"
+        ))]
+        if self.parent_vk().pcs().is_none() {
+            return packed::encode(self);
+        }
         if !self.config().is_active(bank::Class::Large) {
             return encode_proof_hash(self);
         }
@@ -92,6 +105,13 @@ impl bank::RuntimeParts {
     }
 
     pub fn decode_compact(encoded: &[u8]) -> Result<Self, V2Error> {
+        #[cfg(all(
+            feature = "research-capacity-fixtures",
+            feature = "research-binary-hash"
+        ))]
+        if encoded.starts_with(packed::MAGIC) {
+            return packed::decode(encoded);
+        }
         if encoded.starts_with(PROOF_HASH_MAGIC) {
             return decode_proof_hash(encoded);
         }

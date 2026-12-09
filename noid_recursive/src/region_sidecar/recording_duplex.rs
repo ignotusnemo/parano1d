@@ -167,6 +167,14 @@ impl RecordingDuplexRegionVk {
         &self.slices
     }
 
+    #[cfg(all(
+        feature = "research-capacity-fixtures",
+        feature = "research-binary-hash"
+    ))]
+    pub(crate) fn fixed_blocks(&self) -> Option<&[(DuplexLayout, usize)]> {
+        self.selected.is_none().then_some(&self.blocks)
+    }
+
     pub(crate) fn selected_block(&self, arm: usize, role: usize) -> Option<&(DuplexLayout, usize)> {
         match &self.selected {
             Some(selected) => selected.arms.get(arm)?.get(role),

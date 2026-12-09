@@ -7,6 +7,23 @@ use super::super::public_arithmetic::{PackedInputValueTrace, U64Trace};
 use super::super::{flat_const, mul, pin_zero, FieldR1csBuilder, LinExpr, F128};
 use noid_ivc_core::field_circuit::Wire;
 
+fn packed_bit_basis() -> &'static [F128; 128] {
+    static BASIS: std::sync::OnceLock<[F128; 128]> = std::sync::OnceLock::new();
+    BASIS.get_or_init(|| std::array::from_fn(|bit| flat_const(1u128 << bit)))
+}
+
+fn pack_wires(wires: &[Wire]) -> LinExpr {
+    debug_assert!(wires.windows(2).all(|pair| pair[0].0 < pair[1].0));
+    LinExpr {
+        terms: wires
+            .iter()
+            .zip(packed_bit_basis())
+            .map(|(wire, &coefficient)| (wire.0, coefficient))
+            .collect(),
+        constant: F128::ZERO,
+    }
+}
+
 /// Exact unsigned bits, retaining compile-time literals as constant expressions.
 pub fn bits(b: &mut FieldR1csBuilder, expr: &LinExpr, n_bits: usize) -> Vec<LinExpr> {
     assert!(n_bits <= 128);
@@ -36,13 +53,7 @@ pub fn bits(b: &mut FieldR1csBuilder, expr: &LinExpr, n_bits: usize) -> Vec<LinE
 /// Reuse Boolean coordinates while binding each reconstruction in its owning scope.
 pub fn range_check_bits(b: &mut FieldR1csBuilder, expr: &LinExpr, n_bits: usize) -> Vec<Wire> {
     let bits = b.alloc_tower_bits_cached(expr, n_bits);
-    let sum = bits
-        .iter()
-        .enumerate()
-        .fold(LinExpr::zero(), |sum, (i, bit)| {
-            sum.add(&LinExpr::from_wire(*bit).scale(flat_const(1u128 << i)))
-        });
-    pin_zero(b, &sum.add(expr));
+    pin_zero(b, &pack_wires(&bits).add(expr));
     bits
 }
 /// Recover both unsigned halves from one exact packed decomposition.
@@ -53,13 +64,7 @@ pub fn split_packed_input_value(
     let bits = range_check_bits(b, packed, 128);
     let mut half = |offset: usize| {
         let bits: [Wire; 64] = std::array::from_fn(|i| bits[offset + i]);
-        let value = bits
-            .iter()
-            .enumerate()
-            .fold(LinExpr::zero(), |sum, (i, bit)| {
-                sum.add(&LinExpr::from_wire(*bit).scale(flat_const(1u128 << i)))
-            });
-        let value = LinExpr::from_wire(b.materialize(&value));
+        let value = LinExpr::from_wire(b.materialize(&pack_wires(&bits)));
         U64Trace { value, bits }
     };
     PackedInputValueTrace {
@@ -70,11 +75,123 @@ pub fn split_packed_input_value(
 
 pub fn pack(bits: &[LinExpr]) -> LinExpr {
     assert!(bits.len() <= 128);
-    bits.iter()
-        .enumerate()
-        .fold(LinExpr::zero(), |sum, (i, bit)| {
-            sum.add(&bit.scale(flat_const(1u128 << i)))
-        })
+    let mut terms = Vec::with_capacity(bits.iter().map(|bit| bit.terms.len()).sum());
+    let mut constant = F128::ZERO;
+    for (bit, &basis) in bits.iter().zip(packed_bit_basis()) {
+        if bit.constant != F128::ZERO {
+            constant += if bit.constant == F128::ONE {
+                basis
+            } else {
+                bit.constant * basis
+            };
+        }
+        terms.extend(bit.terms.iter().map(|&(wire, coefficient)| {
+            (
+                wire,
+                if coefficient == F128::ONE {
+                    basis
+                } else {
+                    coefficient * basis
+                },
+            )
+        }));
+    }
+    terms.sort_unstable_by_key(|&(wire, _)| wire);
+    terms.dedup_by(|current, previous| {
+        if current.0 == previous.0 {
+            previous.1 += current.1;
+            true
+        } else {
+            false
+        }
+    });
+    terms.retain(|&(_, coefficient)| coefficient != F128::ZERO);
+    LinExpr { terms, constant }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pack_reference(bits: &[LinExpr]) -> LinExpr {
+        bits.iter()
+            .enumerate()
+            .fold(LinExpr::zero(), |sum, (index, bit)| {
+                sum.add(&bit.scale(flat_const(1u128 << index)))
+            })
+    }
+
+    #[test]
+    fn packed_bits_preserve_canonical_affine_terms() {
+        let wires: Vec<_> = (1..=128).map(Wire).collect();
+        let expressions: Vec<_> = wires.iter().copied().map(LinExpr::from_wire).collect();
+        assert_eq!(pack_wires(&wires), pack_reference(&expressions));
+        assert_eq!(pack(&expressions), pack_reference(&expressions));
+        assert_eq!(pack(&[]), LinExpr::zero());
+
+        let canceled = LinExpr::from_wire(Wire(17));
+        let first = canceled.scale(flat_const(2)).add_const(F128::ONE);
+        let second = canceled.add(&LinExpr::from_wire(Wire(3)));
+        let mut mixed = vec![first, second];
+        mixed.extend((2..128).map(|index| {
+            LinExpr::from_wire(Wire((129 - index) as u32))
+                .scale(flat_const(index as u128 + 1))
+                .add_const(flat_const(index as u128))
+        }));
+        assert_eq!(pack(&mixed), pack_reference(&mixed));
+        assert_eq!(pack(&mixed[..2]), pack_reference(&mixed[..2]));
+        assert!(!pack(&mixed[..2]).terms.iter().any(|&(wire, _)| wire == 17));
+    }
+
+    #[cfg(feature = "research-typed-state")]
+    #[test]
+    fn zero_schoolbook_run_rebases_the_original_trace() {
+        for (left, right) in [(16, 16), (12, 23)] {
+            let prepare = || {
+                let mut builder = FieldR1csBuilder::new_witness_only();
+                builder.enable_fused_boolean_pins();
+                builder.enable_reused_linear_rows();
+                builder.alloc_f128(F128::ONE);
+                let inputs = (0..left + right)
+                    .map(|index| {
+                        let value = index % 2 == 0;
+                        let wire = LinExpr::from_wire(builder.alloc_bool(value));
+                        wire.add_const(if index < left && value {
+                            F128::ONE
+                        } else {
+                            F128::ZERO
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                (builder, inputs)
+            };
+            let (mut reference, reference_inputs) = prepare();
+            let (mut replay, replay_inputs) = prepare();
+            for _ in 0..2 {
+                let expected = schoolbook_rows(
+                    &mut reference,
+                    &reference_inputs[..left],
+                    &reference_inputs[left..],
+                );
+                let reproduced = replay_zero_schoolbook(
+                    &mut replay,
+                    &replay_inputs[..left],
+                    &replay_inputs[left..],
+                )
+                .unwrap();
+                assert_eq!(expected, reproduced);
+            }
+            assert_eq!(reference.values(), replay.values());
+            assert_eq!(
+                reference.canonical_zero_ranges(),
+                replay.canonical_zero_ranges()
+            );
+            assert_eq!(
+                reference.product_alias_observation(),
+                replay.product_alias_observation(),
+            );
+        }
+    }
 }
 
 pub fn extend(bits: &[LinExpr], width: usize) -> Vec<LinExpr> {
@@ -99,7 +216,8 @@ fn majority(b: &mut FieldR1csBuilder, a: &LinExpr, c: &LinExpr, carry: &LinExpr)
     } else {
         (a, c, carry)
     };
-    mul(b, &x.add(z), &y.add(z)).add(z)
+    b.witness_majority(x, y, z, F128::ZERO)
+        .unwrap_or_else(|| mul(b, &x.add(z), &y.add(z)).add(z))
 }
 
 /// Inputs are boolean expressions; the full-adder identities preserve that
@@ -137,7 +255,9 @@ pub fn less_than(b: &mut FieldR1csBuilder, a: &[LinExpr], c: &[LinExpr]) -> LinE
     assert!(!a.is_empty());
     let mut less = LinExpr::zero();
     for (ai, ci) in a.iter().zip(c) {
-        less = mul(b, &ai.add(ci).add_const(F128::ONE), &less.add(ci)).add(ci);
+        less = b
+            .witness_majority(ai, &less, ci, F128::ONE)
+            .unwrap_or_else(|| mul(b, &ai.add(ci).add_const(F128::ONE), &less.add(ci)).add(ci));
     }
     less
 }
@@ -147,6 +267,81 @@ fn static_zero(x: &LinExpr) -> bool {
 }
 
 fn schoolbook(b: &mut FieldR1csBuilder, a: &[LinExpr], c: &[LinExpr]) -> Vec<LinExpr> {
+    #[cfg(feature = "research-typed-state")]
+    if let Some(output) = replay_zero_schoolbook(b, a, c) {
+        return output;
+    }
+    schoolbook_rows(b, a, c)
+}
+
+#[cfg(feature = "research-typed-state")]
+fn replay_zero_schoolbook(
+    b: &mut FieldR1csBuilder,
+    a: &[LinExpr],
+    c: &[LinExpr],
+) -> Option<Vec<LinExpr>> {
+    use noid_ivc_core::field_circuit::ZeroWitnessRun;
+    use std::sync::OnceLock;
+
+    const MIN_WIDTH: usize = 8;
+    const MAX_WIDTH: usize = 32;
+    const WIDTHS: usize = MAX_WIDTH - MIN_WIDTH + 1;
+    type Plan = Option<(ZeroWitnessRun, Vec<LinExpr>)>;
+    static PLANS: [OnceLock<Plan>; WIDTHS * WIDTHS] = [const { OnceLock::new() }; WIDTHS * WIDTHS];
+    if !(MIN_WIDTH..=MAX_WIDTH).contains(&a.len())
+        || !(MIN_WIDTH..=MAX_WIDTH).contains(&c.len())
+        || !b.can_append_zero_witness_run()
+    {
+        return None;
+    }
+    // Every partial product allocates a fresh wire when both inputs are
+    // nonconstant. With a zero operand all those wire values are zero.
+    if a.iter().chain(c).any(LinExpr::is_const)
+        || !(a.iter().all(|bit| bit.eval(b.values()) == F128::ZERO)
+            || c.iter().all(|bit| bit.eval(b.values()) == F128::ZERO))
+        || !super::super::PIN_GATES.with(|gates| gates.borrow().is_empty())
+    {
+        return None;
+    }
+    let plan = (a.len() - MIN_WIDTH) * WIDTHS + c.len() - MIN_WIDTH;
+    let (run, output) = PLANS[plan]
+        .get_or_init(|| {
+            let mut template = FieldR1csBuilder::new_witness_only();
+            template.enable_fused_boolean_pins();
+            template.enable_reused_linear_rows();
+            let inputs = (0..a.len() + c.len())
+                .map(|_| LinExpr::from_wire(template.alloc_bool(false)))
+                .collect::<Vec<_>>();
+            let start = template.num_wires();
+            let mut output = schoolbook_rows(&mut template, &inputs[..a.len()], &inputs[a.len()..]);
+            let run = start..template.num_wires();
+            for bit in &mut output {
+                for (wire, _) in &mut bit.terms {
+                    if !run.contains(&(*wire as usize)) {
+                        return None;
+                    }
+                    *wire -= start as u32;
+                }
+            }
+            Some((template.capture_zero_witness_run(start)?, output))
+        })
+        .as_ref()?;
+    let start = b.append_zero_witness_run(run)?;
+    Some(
+        output
+            .iter()
+            .cloned()
+            .map(|mut bit| {
+                for (wire, _) in &mut bit.terms {
+                    *wire += start;
+                }
+                bit
+            })
+            .collect(),
+    )
+}
+
+fn schoolbook_rows(b: &mut FieldR1csBuilder, a: &[LinExpr], c: &[LinExpr]) -> Vec<LinExpr> {
     let width = a.len() + c.len();
     let mut columns = vec![Vec::<LinExpr>::new(); width + 1];
     for (i, ai) in a.iter().enumerate() {
@@ -159,9 +354,11 @@ fn schoolbook(b: &mut FieldR1csBuilder, a: &[LinExpr], c: &[LinExpr]) -> Vec<Lin
         while columns[i].len() > 2 {
             let z = columns[i].pop().unwrap();
             let y = columns[i].pop().unwrap();
-            let x = columns[i].pop().unwrap();
-            columns[i].push(x.add(&y).add(&z));
+            let mut x = columns[i].pop().unwrap();
             let carry = majority(b, &x, &y, &z);
+            x.add_assign(&y);
+            x.add_assign(&z);
+            columns[i].push(x);
             columns[i + 1].push(carry);
         }
         let bit = match columns[i].as_slice() {
@@ -222,11 +419,11 @@ fn absolute_difference(
             (a != c).then_some(a == F128::ZERO && c == F128::ONE)
         })
         .unwrap_or(false);
-    let exchange = LinExpr::from_wire(b.alloc_bool(exchange));
+    let switch = b.alloc_bool(exchange);
     let delta = a
         .iter()
         .zip(c)
-        .map(|(a, c)| mul(b, &exchange, &a.add(c)))
+        .map(|(a, c)| b.switch_delta(switch, a, c))
         .collect::<Vec<_>>();
     let larger = a
         .iter()
@@ -239,7 +436,7 @@ fn absolute_difference(
         .map(|(c, d)| c.add(d))
         .collect::<Vec<_>>();
     let difference = checked_subtract(b, &larger, &smaller);
-    (sparse(b, difference), exchange)
+    (sparse(b, difference), LinExpr::from_wire(switch))
 }
 
 /// One full adder performs either unsigned addition or subtraction. The

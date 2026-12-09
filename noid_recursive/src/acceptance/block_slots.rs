@@ -96,8 +96,8 @@ use super::trace::zk_authorization_candidate::{
 };
 use super::trace::{
     alloc_block, const_block, flat_const, flat_of, integer_add_no_overflow, lt_strict_expr, mul,
-    pin_eq, pin_lt_strict, pin_zero, poseidon2b_permute, range_check_bits, FieldR1csBuilder,
-    LinExpr, Wire, F128,
+    pin_eq, pin_lt_strict, pin_zero, poseidon2b_permute, range_check_bits, select_by_bit,
+    FieldR1csBuilder, LinExpr, Wire, F128,
 };
 use crate::acceptance::history_step::{
     HistoryStepBlockComponents, V2ContractComponentInput, V2_CONTRACT_SLOTS,
@@ -561,7 +561,7 @@ fn select_expr(
     when_one: &LinExpr,
     when_zero: &LinExpr,
 ) -> LinExpr {
-    when_zero.add(&mul(b, selector, &when_one.add(when_zero)))
+    select_by_bit(b, selector, when_zero, when_one)
 }
 
 fn constant_spine_inputs_trace(native: &SpineInputs) -> SpineInputsTrace {
@@ -3050,8 +3050,12 @@ fn build_selected_zk_block_slots_core(
             .iter()
             .map(|opening| (opening.root(), *opening))
             .collect::<std::collections::HashMap<_, _>>();
-        let capacity = match profile {
-            BlockRelationProfile::ScheduledV2(config) => config.native_action_capacity().unwrap(),
+        let (capacity, prune_action_payload) = match profile {
+            BlockRelationProfile::ScheduledV2(config) => (
+                config.native_action_capacity().unwrap(),
+                cfg!(feature = "research-financial-route-prefix")
+                    && config.proof_hash_activation().is_some(),
+            ),
             _ => unreachable!("native actions use the scheduled profile"),
         };
         if let Some(financial) = financial_config {
@@ -3069,6 +3073,7 @@ fn build_selected_zk_block_slots_core(
                     &paged_spend.native_pages,
                     headers,
                     capacity,
+                    prune_action_payload,
                     |root| openings.get(&root).copied(),
                 )
             } else {

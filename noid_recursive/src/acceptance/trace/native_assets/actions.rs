@@ -11,11 +11,11 @@ use noid_tx::native_assets::NativeOpening;
 
 use super::super::action_surface::{ActionRowTrace, ActionSurfaceTrace};
 use super::super::paged_spend::NativePageContextTrace;
-use super::super::permutation_network::route_permutation_network;
+use super::super::permutation_network::route_permutation_prefix;
 use super::super::public_arithmetic::{split_packed_input_value, UserPublicArithmeticTrace};
 use super::super::{
     alloc_block, flat_const, integer_add_no_overflow, mul, pin_eq, pin_zero, range_check_bits,
-    FieldR1csBuilder, LinExpr, F128,
+    select_by_bit, FieldR1csBuilder, LinExpr, F128,
 };
 use super::arithmetic::{less_than, pack};
 use super::header::{FinancialNativeHeaderTrace, NativeHeaderTrace};
@@ -52,7 +52,7 @@ fn tower(b: &FieldR1csBuilder, value: &LinExpr) -> u128 {
 }
 
 fn select(b: &mut FieldR1csBuilder, when: &LinExpr, yes: &LinExpr, no: &LinExpr) -> LinExpr {
-    no.add(&mul(b, when, &yes.add(no)))
+    select_by_bit(b, when, no, yes)
 }
 
 /// Ordinary-only classes preserve typed entries and cannot consume them as NOID.
@@ -216,19 +216,30 @@ fn bind_native_action_selectors_inner(
 
 pub(super) fn route_sorted(
     b: &mut FieldR1csBuilder,
+    rows: Vec<Vec<LinExpr>>,
+    width: usize,
+    keys: impl Fn(&FieldR1csBuilder, &[LinExpr]) -> Vec<u128>,
+) -> Vec<Vec<LinExpr>> {
+    let payload_rows = rows.len().max(1).next_power_of_two();
+    route_sorted_prefix(b, rows, width, payload_rows, keys)
+}
+
+pub(super) fn route_sorted_prefix(
+    b: &mut FieldR1csBuilder,
     mut rows: Vec<Vec<LinExpr>>,
     width: usize,
+    payload_rows: usize,
     keys: impl Fn(&FieldR1csBuilder, &[LinExpr]) -> Vec<u128>,
 ) -> Vec<Vec<LinExpr>> {
     let capacity = rows.len().max(1).next_power_of_two();
     rows.resize_with(capacity, || vec![LinExpr::zero(); width]);
     let mut order: Vec<_> = (0..capacity).collect();
-    order.sort_by_key(|&i| (tower(b, &rows[i][0]) == 0, keys(b, &rows[i]), i));
+    order.sort_by_cached_key(|&i| (tower(b, &rows[i][0]) == 0, keys(b, &rows[i]), i));
     let mut permutation = vec![0; capacity];
     for (target, source) in order.into_iter().enumerate() {
         permutation[source] = target;
     }
-    route_permutation_network(b, rows, &permutation)
+    route_permutation_prefix(b, rows, &permutation, payload_rows)
 }
 
 /// Route the complete selected action set after allocator packing. Every

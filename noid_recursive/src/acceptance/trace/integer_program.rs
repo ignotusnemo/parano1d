@@ -206,16 +206,18 @@ fn integer_results_v2_1(
     for (index, (&a, &c)) in left.iter().zip(right).enumerate() {
         let a = LinExpr::from_wire(a);
         let c = LinExpr::from_wire(c);
-        let comparison = mul(b, &a.add(&c).add_const(F128::ONE), &less.add(&c));
-        less = comparison.add(&c);
+        less = b
+            .witness_majority(&a, &less, &c, F128::ONE)
+            .unwrap_or_else(|| mul(b, &a.add(&c).add_const(F128::ONE), &less.add(&c)).add(&c));
 
         let adjusted = c.add(subtract);
         let sum_bit = a.add(&adjusted).add(&carry);
         sum = sum.add(&sum_bit.scale(flat_const(1u128 << index)));
         // For bits x, y, z, the carry is (x + z)(y + z) + z.
         // Keep z sparse so the next row also has bounded support.
-        let next_carry = mul(b, &adjusted.add(&a), &carry.add(&a));
-        carry = next_carry.add(&a);
+        carry = b
+            .witness_majority(&adjusted, &carry, &a, F128::ZERO)
+            .unwrap_or_else(|| mul(b, &adjusted.add(&a), &carry.add(&a)).add(&a));
     }
     (less, equal, sum, carry)
 }

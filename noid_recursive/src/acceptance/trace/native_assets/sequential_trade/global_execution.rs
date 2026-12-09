@@ -75,18 +75,18 @@ fn lookup_market(
         let matches = is_zero(b, &index.add(&number(position as u128)));
         let selected = mul(b, live, &matches);
         let selected = mul(b, &selected, &market.live);
-        result.live = result.live.add(&selected);
+        result.live.add_assign(&selected);
         for lane in 0..2 {
-            result.asset[lane] = result.asset[lane].add(&mul(b, &selected, &market.asset[lane]));
+            result.asset[lane].add_assign(&mul(b, &selected, &market.asset[lane]));
         }
-        result.curve = result.curve.add(&mul(b, &selected, &market.curve));
-        result.supply = result.supply.add(&mul(b, &selected, &market.supply));
-        result.base_reserve = result
+        result.curve.add_assign(&mul(b, &selected, &market.curve));
+        result.supply.add_assign(&mul(b, &selected, &market.supply));
+        result
             .base_reserve
-            .add(&mul(b, &selected, &market.base_reserve));
-        result.quote_reserve = result
+            .add_assign(&mul(b, &selected, &market.base_reserve));
+        result
             .quote_reserve
-            .add(&mul(b, &selected, &market.quote_reserve));
+            .add_assign(&mul(b, &selected, &market.quote_reserve));
         selectors.push(selected);
     }
     pin_eq(b, &result.live, live);
@@ -256,8 +256,8 @@ pub fn bind_global_trade_execution(
         for (item, seen) in policies.iter().zip(&consumed) {
             let available = mul(b, &item.policy.live, &seen.add_const(F128::ONE));
             let first = mul(b, &available, &first_remaining.add_const(F128::ONE));
-            first_remaining = first_remaining.add(&first);
-            market_index = market_index.add(&mul(b, &first, &item.market_index));
+            first_remaining.add_assign(&first);
+            market_index.add_assign(&mul(b, &first, &item.market_index));
         }
         pin_eq(b, &first_remaining, live);
         let (market, market_selectors) = lookup_market(b, live, &market_index, markets);
@@ -303,8 +303,8 @@ pub fn bind_global_trade_execution(
             );
             let preferred = mul(b, &preferred, &found_preferred.add_const(F128::ONE));
             let any = mul(b, &available, &found_any.add_const(F128::ONE));
-            found_preferred = found_preferred.add(&preferred);
-            found_any = found_any.add(&any);
+            found_preferred.add_assign(&preferred);
+            found_any.add_assign(&any);
             first_preferred.push(preferred);
             first_any.push(any);
         }
@@ -324,11 +324,11 @@ pub fn bind_global_trade_execution(
             pin_eq(b, &selected, &expected);
             let repeated = mul(b, &selected, &consumed[index]);
             pin_zero(b, &repeated);
-            consumed[index] = consumed[index].add(&selected);
-            chosen_count = chosen_count.add(&selected);
-            sell = sell.add(&mul(b, &selected, &item.policy.sell));
-            gross = gross.add(&mul(b, &selected, &item.policy.gross_input));
-            minimum = minimum.add(&mul(b, &selected, &item.policy.minimum_output));
+            consumed[index].add_assign(&selected);
+            chosen_count.add_assign(&selected);
+            sell.add_assign(&mul(b, &selected, &item.policy.sell));
+            gross.add_assign(&mul(b, &selected, &item.policy.gross_input));
+            minimum.add_assign(&mul(b, &selected, &item.policy.minimum_output));
         }
         pin_eq(b, &chosen_count, live);
         let (result, successor_curve_state) = bind_sequential_trade_step_with_curve(
@@ -351,7 +351,7 @@ pub fn bind_global_trade_execution(
             let available = mul(b, &item.policy.live, &seen.add_const(F128::ONE));
             let available = mul(b, &available, &same);
             let first = mul(b, &available, &remains.add_const(F128::ONE));
-            remains = remains.add(&first);
+            remains.add_assign(&first);
         }
         let market_end = mul(b, live, &remains.add_const(F128::ONE));
         for ((final_market, end_count), selected) in final_markets

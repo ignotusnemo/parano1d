@@ -95,6 +95,20 @@ fn pin_transcript_constant_coordinates(
         .collect()
 }
 
+pub(super) fn observe_pinned_c1_point(
+    b: &mut FieldR1csBuilder,
+    channel: &mut impl FsChannelOps,
+    point: &[ExtExpr],
+) {
+    let flattened = flatten_ext_lanes(point);
+    let pinned = pin_transcript_constant_coordinates(b, &flattened);
+    let point = pinned
+        .chunks_exact(2)
+        .map(|pair| ExtExpr::new(pair[0].clone(), pair[1].clone()))
+        .collect::<Vec<_>>();
+    channel.observe_f256_slice(b, &point);
+}
+
 /// Allocate a witness digest (two flat lanes).
 pub fn alloc_flat_digest(b: &mut FieldR1csBuilder, d: &Hash) -> FlatDigestExpr {
     let [lo, hi] = flat_digest_lanes(d);
@@ -182,6 +196,14 @@ pub fn merkle_hash_pair_trace_with_version(
         let rb = digest_bytes_of_lanes(expr_flat_u128(b, &r[0]), expr_flat_u128(b, &r[1]));
         return const_flat_digest(&merkle::hash_pair_with_version(&lb, &rb, version));
     }
+    #[cfg(feature = "research-binary-hash")]
+    if version == noid_poseidon2b::native::ProofNodeHashVersion::Blake3 {
+        return super::binary_hash::hash_lanes(
+            b,
+            &[l[0].clone(), l[1].clone(), r[0].clone(), r[1].clone()],
+            MERKLE_NODE_TAG,
+        );
+    }
     let [iv_hi, iv_lo] = tag_iv_flat_f128(MERKLE_NODE_TAG);
     if version == noid_poseidon2b::native::ProofNodeHashVersion::FixedCapacity {
         let first = poseidon2b_permute(
@@ -204,6 +226,11 @@ pub fn merkle_hash_pair_trace_with_version(
         );
         return [second[0].clone(), second[1].clone()];
     }
+    assert_eq!(
+        version,
+        noid_poseidon2b::native::ProofNodeHashVersion::FeedForward,
+        "unsupported recursive proof-node hash profile"
+    );
     let state = [
         l[0].clone(),
         l[1].clone(),
@@ -286,6 +313,26 @@ pub fn merkle_hash_leaf_lanes_trace(b: &mut FieldR1csBuilder, lanes: &[LinExpr])
         }
     }
     [state[0].clone(), state[1].clone()]
+}
+
+pub fn merkle_hash_leaf_lanes_trace_with_version(
+    b: &mut FieldR1csBuilder,
+    lanes: &[LinExpr],
+    version: noid_poseidon2b::native::ProofNodeHashVersion,
+) -> FlatDigestExpr {
+    #[cfg(feature = "research-binary-hash")]
+    if version == noid_poseidon2b::native::ProofNodeHashVersion::Blake3 {
+        return super::binary_hash::hash_lanes(b, lanes, MERKLE_LEAF_TAG);
+    }
+    assert!(
+        matches!(
+            version,
+            noid_poseidon2b::native::ProofNodeHashVersion::FeedForward
+                | noid_poseidon2b::native::ProofNodeHashVersion::FixedCapacity
+        ),
+        "unsupported recursive leaf hash profile"
+    );
+    merkle_hash_leaf_lanes_trace(b, lanes)
 }
 
 /// Absorb a witness digest into the FS channel exactly as the native
@@ -761,6 +808,7 @@ impl C1ZerocheckProofTrace {
     }
 }
 
+#[derive(Clone)]
 pub struct C1ZerocheckClaimTrace {
     pub z: ExtExpr,
     pub mlv_challenges: Vec<ExtExpr>,
@@ -1055,6 +1103,8 @@ fn lincheck_final_sum_trace(
 fn lincheck_final_sum_c1_trace(
     b: &mut FieldR1csBuilder,
     r1cs: &FieldR1cs,
+    layout: (usize, Option<usize>),
+    fixed_row_products: bool,
     alpha: &ExtExpr,
     beta: Option<&ExtExpr>,
     lambda: &[ExtExpr],
@@ -1064,16 +1114,125 @@ fn lincheck_final_sum_c1_trace(
 ) -> ExtExpr {
     use std::collections::BTreeMap;
 
-    let count = 1usize << r1cs.k_skip;
+    let (k_skip, const_pin) = layout;
+    let count = 1usize << k_skip;
     assert_eq!(lambda.len(), count);
     assert_eq!(z_partial.len(), count);
-    assert_eq!(e_rest.len(), 1usize << (r1cs.k_log - r1cs.k_skip));
+    assert_eq!(e_rest.len(), 1usize << (r1cs.k_log - k_skip));
     assert_eq!(q_rest.len(), e_rest.len());
+
+    if k_skip == 0 {
+        fn consolidate(mut terms: Vec<(u32, F128)>, constant: F128) -> LinExpr {
+            terms.sort_unstable_by_key(|&(wire, _)| wire);
+            terms.dedup_by(|next, previous| {
+                if next.0 != previous.0 {
+                    return false;
+                }
+                previous.1 += next.1;
+                true
+            });
+            terms.retain(|&(_, coefficient)| coefficient != F128::ZERO);
+            LinExpr { terms, constant }
+        }
+
+        // For the compression circuit, collect all destination-column
+        // weights in one linear expression before multiplying by the row
+        // weight. Bound each accumulated expression to one chunk.
+        let q_values =
+            (fixed_row_products && b.can_evaluate_witness_projection(q_rest)).then(|| {
+                q_rest
+                    .iter()
+                    .map(|value| value.eval(b.values()))
+                    .collect::<Vec<_>>()
+            });
+        let sparse_row_sum =
+            |b: &mut FieldR1csBuilder, matrix: &noid_ivc_core::field_r1cs::SparseFieldMatrix| {
+                let mut chunks = ExtExpr::zero();
+                const ROWS_PER_SUM: usize = 128;
+                for start in (0..matrix.num_rows).step_by(ROWS_PER_SUM) {
+                    let mut chunk = ExtExpr::zero();
+                    for (offset, e) in e_rest[start..matrix.num_rows.min(start + ROWS_PER_SUM)]
+                        .iter()
+                        .enumerate()
+                    {
+                        let row = start + offset;
+                        if let Some(q_values) = &q_values {
+                            let value =
+                                matrix
+                                    .row(row)
+                                    .fold(F256::ZERO, |sum, (column, coefficient)| {
+                                        let q = q_values[column as usize];
+                                        sum + if coefficient == F128::ONE {
+                                            q
+                                        } else {
+                                            q.scale_base(coefficient)
+                                        }
+                                    });
+                            // Keep the symbolic sidecar's three product slots
+                            // even though this operand now carries only a value.
+                            chunk = chunk.add(&b.mul_f256(e, &ExtExpr::constant(value)));
+                            continue;
+                        }
+                        let mut terms = [
+                            Vec::with_capacity(matrix.row_cols(row).len()),
+                            Vec::with_capacity(matrix.row_cols(row).len()),
+                        ];
+                        let mut constant = [F128::ZERO; 2];
+                        for (column, coefficient) in matrix.row(row) {
+                            let weight = &q_rest[column as usize];
+                            for ((terms, constant), lane) in terms
+                                .iter_mut()
+                                .zip(&mut constant)
+                                .zip([&weight.lo, &weight.hi])
+                            {
+                                if coefficient == F128::ONE {
+                                    terms.extend_from_slice(&lane.terms);
+                                    *constant += lane.constant;
+                                } else {
+                                    terms.extend(
+                                        lane.terms
+                                            .iter()
+                                            .map(|&(wire, weight)| (wire, weight * coefficient)),
+                                    );
+                                    *constant += lane.constant * coefficient;
+                                }
+                            }
+                        }
+                        let [lo, hi] = terms;
+                        let columns = ExtExpr::new(
+                            consolidate(lo, constant[0]),
+                            consolidate(hi, constant[1]),
+                        );
+                        let product = if fixed_row_products {
+                            b.mul_f256(e, &columns)
+                        } else {
+                            mul_ext(b, e, &columns)
+                        };
+                        chunk = chunk.add(&product);
+                    }
+                    let (lo, hi) = b.materialize_f256(&chunk);
+                    chunks = chunks.add(&ExtExpr::new(
+                        LinExpr::from_wire(lo),
+                        LinExpr::from_wire(hi),
+                    ));
+                }
+                chunks
+            };
+        let a = sparse_row_sum(b, &r1cs.a_0);
+        let c = sparse_row_sum(b, &r1cs.b_0);
+        let mixed = mul_ext(b, alpha, &a).add(&c);
+        let weight = mul_ext(b, &lambda[0], &z_partial[0]);
+        let mut result = mul_ext(b, &mixed, &weight);
+        if let (Some(beta), Some(column)) = (beta, const_pin) {
+            let pin = mul_ext(b, &z_partial[0], &q_rest[column]);
+            result = result.add(&mul_ext(b, beta, &pin));
+        }
+        return result;
+    }
 
     type Block = Vec<(usize, usize, F128)>;
     let mut blocks_a: BTreeMap<(usize, usize), Block> = BTreeMap::new();
     let mut blocks_b: BTreeMap<(usize, usize), Block> = BTreeMap::new();
-    let k_skip = r1cs.k_skip;
     let mask = count - 1;
     for (matrix, blocks) in [(&r1cs.a_0, &mut blocks_a), (&r1cs.b_0, &mut blocks_b)] {
         for row in 0..matrix.num_rows {
@@ -1131,7 +1290,7 @@ fn lincheck_final_sum_c1_trace(
     let sum_b = block_sum(&blocks_b, b);
     let mut result = mul_ext(b, alpha, &sum_a).add(&sum_b);
 
-    if let (Some(beta), Some(column)) = (beta, r1cs.const_pin) {
+    if let (Some(beta), Some(column)) = (beta, const_pin) {
         let pin = mul_ext(b, &z_partial[column & mask], &q_rest[column >> k_skip]);
         result = result.add(&mul_ext(b, beta, &pin));
     }
@@ -1248,8 +1407,35 @@ pub fn lincheck_verify_c1_trace(
     b_value: &ExtExpr,
     proof: &C1LincheckProofTrace,
 ) -> C1LincheckClaimTrace {
+    lincheck_verify_c1_trace_with_layout(
+        b,
+        channel,
+        r1cs,
+        (r1cs.k_skip, r1cs.const_pin),
+        false,
+        m,
+        point,
+        a_value,
+        b_value,
+        proof,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lincheck_verify_c1_trace_with_layout(
+    b: &mut FieldR1csBuilder,
+    channel: &mut impl FsChannelOps,
+    r1cs: &FieldR1cs,
+    layout: (usize, Option<usize>),
+    fixed_row_products: bool,
+    m: usize,
+    point: &C1QuirkyPointTrace,
+    a_value: &ExtExpr,
+    b_value: &ExtExpr,
+    proof: &C1LincheckProofTrace,
+) -> C1LincheckClaimTrace {
     let k_log = r1cs.k_log;
-    let k_skip = r1cs.k_skip;
+    let (k_skip, const_pin) = layout;
     let count = 1usize << k_skip;
     let inner_rest_len = k_log - k_skip;
     assert!(k_skip <= k_log, "k_skip exceeds k_log");
@@ -1264,7 +1450,7 @@ pub fn lincheck_verify_c1_trace(
     let e_rest = eq_ind_partial_eval_ext_trace(b, &point.x_inner_rest);
 
     let mut running = mul_ext(b, &alpha, a_value).add(b_value);
-    let beta = if r1cs.const_pin.is_some() {
+    let beta = if const_pin.is_some() {
         let beta = channel.sample_f256(b);
         running = running.add(&beta);
         Some(beta)
@@ -1292,6 +1478,8 @@ pub fn lincheck_verify_c1_trace(
     let final_sum = lincheck_final_sum_c1_trace(
         b,
         r1cs,
+        layout,
+        fixed_row_products,
         &alpha,
         beta.as_ref(),
         &lambda,
@@ -1752,7 +1940,8 @@ impl C1BaseFoldProofTrace {
         let log_dim = log_msg_len - log_batch_size;
         let k_code = log_dim + params.log_inv_rate;
         let num_ntts = 1usize << log_batch_size;
-        let arities = compute_fri_arities(log_dim);
+        let arities =
+            pcs::compute_c1_fri_arities(log_dim, params.log_inv_rate, params.node_hash_version());
         let (num_fri_commits, tail_layout) = pcs::fri_commit_layout(k_code, &arities);
         let first_arity = arities.first().copied().unwrap_or(0);
 
@@ -2398,7 +2587,11 @@ pub fn basefold_verify_trace(
             );
             obs.push(&q.initial_leaf, bits, initial_codeword_root);
         } else {
-            let initial_leaf_hash = merkle_hash_leaf_lanes_trace(b, &q.initial_leaf);
+            let initial_leaf_hash = merkle_hash_leaf_lanes_trace_with_version(
+                b,
+                &q.initial_leaf,
+                params.node_hash_version(),
+            );
             verify_merkle_path_trace(
                 b,
                 initial_codeword_root,
@@ -2430,7 +2623,11 @@ pub fn basefold_verify_trace(
                     &proof.post_row_batch_commit,
                 );
             } else {
-                let post_leaf_hash = merkle_hash_leaf_lanes_trace(b, &q.post_row_batch_leaf);
+                let post_leaf_hash = merkle_hash_leaf_lanes_trace_with_version(
+                    b,
+                    &q.post_row_batch_leaf,
+                    params.node_hash_version(),
+                );
                 verify_merkle_path_trace(
                     b,
                     &proof.post_row_batch_commit,
@@ -2471,7 +2668,8 @@ pub fn basefold_verify_trace(
                     &proof.round_commitments[i],
                 );
             } else {
-                let epoch_leaf_hash = merkle_hash_leaf_lanes_trace(b, leaf);
+                let epoch_leaf_hash =
+                    merkle_hash_leaf_lanes_trace_with_version(b, leaf, params.node_hash_version());
                 verify_merkle_path_trace(
                     b,
                     &proof.round_commitments[i],
@@ -2541,6 +2739,72 @@ pub fn basefold_verify_trace(
     (challenges, bit_ranges)
 }
 
+/// Route table entries and query rows through a constrained permutation.
+/// Each query has to copy the address and both value lanes of its predecessor.
+/// The first row is a table entry, so every group is anchored to the table.
+fn bind_batched_tail_queries(
+    b: &mut FieldR1csBuilder,
+    table: &[ExtExpr],
+    queries: &[(&[LinExpr], ExtExpr)],
+) {
+    use super::permutation_network::route_permutation_network;
+
+    let log = table.len().ilog2() as usize;
+    assert_eq!(table.len(), 1 << log);
+    let row = |query, address, value: &ExtExpr| {
+        vec![
+            LinExpr::constant(query),
+            address,
+            value.lo.clone(),
+            value.hi.clone(),
+        ]
+    };
+    let mut rows: Vec<_> = table
+        .iter()
+        .enumerate()
+        .map(|(index, value)| {
+            row(
+                F128::ZERO,
+                LinExpr::constant(f128_from_u128(index as u128)),
+                value,
+            )
+        })
+        .collect();
+    rows.extend(queries.iter().map(|(bits, value)| {
+        assert_eq!(bits.len(), log);
+        let address = bits
+            .iter()
+            .enumerate()
+            .fold(LinExpr::zero(), |address, (index, bit)| {
+                address.add(&bit.scale(f128_from_u128(1u128 << index)))
+            });
+        row(F128::ONE, address, value)
+    }));
+    // Duplicate the authentic zero address and its value in the padding.
+    let dummy = rows[0].clone();
+    rows.resize(rows.len().next_power_of_two(), dummy);
+    let mut order: Vec<_> = (0..rows.len()).collect();
+    order.sort_by_cached_key(|&i| {
+        (
+            rows[i][1].eval(b.values()).lo,
+            rows[i][0].eval(b.values()).lo,
+        )
+    });
+    let mut permutation = vec![0; rows.len()];
+    for (destination, source) in order.into_iter().enumerate() {
+        permutation[source] = destination;
+    }
+    let rows = route_permutation_network(b, rows, &permutation);
+    pin_eq(b, &rows[0][0], &LinExpr::zero());
+    for pair in rows.windows(2) {
+        let tag = &pair[1][0];
+        for (previous, current) in pair[0][1..].iter().zip(&pair[1][1..]) {
+            let mismatch = mul(b, tag, &previous.add(current));
+            pin_eq(b, &mismatch, &LinExpr::zero());
+        }
+    }
+}
+
 pub fn basefold_verify_c1_trace(
     b: &mut FieldR1csBuilder,
     channel: &mut impl FsChannelOps,
@@ -2555,7 +2819,8 @@ pub fn basefold_verify_c1_trace(
     let log_inv_rate = params.log_inv_rate;
     let log_dim = log_msg_len - log_batch_size;
     let k_code = log_dim + log_inv_rate;
-    let arities = compute_fri_arities(log_dim);
+    let arities =
+        pcs::compute_c1_fri_arities(log_dim, params.log_inv_rate, params.node_hash_version());
     let (num_fri_commits, tail_layout) = pcs::fri_commit_layout(k_code, &arities);
     let first_arity = arities.first().copied().unwrap_or(0);
     let ntt = AdditiveNttF128::standard(k_code);
@@ -2629,6 +2894,14 @@ pub fn basefold_verify_c1_trace(
     assert_eq!(query_bits.len(), query_count, "query positions off shape");
     crate::acceptance::row_ledger_mark(b, &mut ledger, "R-pcs-c1: grind + query sample");
 
+    #[cfg(feature = "research-binary-tail-batch")]
+    let batched_tail = params.node_hash_version()
+        == noid_poseidon2b::native::ProofNodeHashVersion::Blake3
+        && proof.plaintext_tail.len() >= 512
+        && query_count >= 64;
+    #[cfg(not(feature = "research-binary-tail-batch"))]
+    let batched_tail = false;
+    let mut tail_queries = Vec::new();
     for (query, bits) in proof.queries.iter().zip(&query_bits) {
         if let Some(obligations) = region.as_deref_mut() {
             assert!(
@@ -2637,7 +2910,11 @@ pub fn basefold_verify_c1_trace(
             );
             obligations.push(&query.initial_leaf, bits, initial_codeword_root);
         } else {
-            let leaf_hash = merkle_hash_leaf_lanes_trace(b, &query.initial_leaf);
+            let leaf_hash = merkle_hash_leaf_lanes_trace_with_version(
+                b,
+                &query.initial_leaf,
+                params.node_hash_version(),
+            );
             verify_merkle_path_trace(
                 b,
                 initial_codeword_root,
@@ -2667,7 +2944,11 @@ pub fn basefold_verify_c1_trace(
                     &proof.post_row_batch_commit,
                 );
             } else {
-                let leaf_hash = merkle_hash_leaf_lanes_trace(b, &post_leaf_lanes);
+                let leaf_hash = merkle_hash_leaf_lanes_trace_with_version(
+                    b,
+                    &post_leaf_lanes,
+                    params.node_hash_version(),
+                );
                 verify_merkle_path_trace(
                     b,
                     &proof.post_row_batch_commit,
@@ -2709,7 +2990,11 @@ pub fn basefold_verify_c1_trace(
                     &proof.round_commitments[epoch],
                 );
             } else {
-                let leaf_hash = merkle_hash_leaf_lanes_trace(b, &leaf_lanes);
+                let leaf_hash = merkle_hash_leaf_lanes_trace_with_version(
+                    b,
+                    &leaf_lanes,
+                    params.node_hash_version(),
+                );
                 verify_merkle_path_trace(
                     b,
                     &proof.round_commitments[epoch],
@@ -2741,15 +3026,19 @@ pub fn basefold_verify_c1_trace(
 
         if let Some((_, tail_cumulative_arity)) = tail_layout {
             assert_eq!(cumulative_arity, tail_cumulative_arity);
-            let at_tail = evaluate_slice_ext_at_base_trace(
-                b,
-                &proof.plaintext_tail,
-                &bits[cumulative_arity..],
-            );
-            pin_eq_ext(b, &at_tail, &expected);
+            let tail_bits = &bits[cumulative_arity..];
+            if batched_tail {
+                tail_queries.push((tail_bits, expected));
+            } else {
+                let at_tail = evaluate_slice_ext_at_base_trace(b, &proof.plaintext_tail, tail_bits);
+                pin_eq_ext(b, &at_tail, &expected);
+            }
         } else {
             pin_eq_ext(b, &proof.final_codeword[0], &expected);
         }
+    }
+    if batched_tail {
+        bind_batched_tail_queries(b, &proof.plaintext_tail, &tail_queries);
     }
     crate::acceptance::row_ledger_mark(b, &mut ledger, "R-pcs-c1: per-query folds+paths");
 
@@ -2831,6 +3120,23 @@ impl<'a, C> FieldPostCommitTraceContext<'a, C> {
             base: self.claims,
             c1: self.c1_claims,
         }
+    }
+
+    #[cfg(feature = "research-typed-state")]
+    pub(crate) fn collect_c1<Output>(
+        root: &'a FlatDigestExpr,
+        log: usize,
+        channel: &'a mut C,
+        replay: impl FnOnce(&mut Self) -> Result<Output, crate::region_sidecar::RegionSidecarError>,
+    ) -> Result<(Output, Vec<C1QuirkyDirectClaimTrace>), crate::region_sidecar::RegionSidecarError>
+    {
+        let mut context = Self::new(root, log, channel);
+        let output = replay(&mut context)?;
+        let claims = context.finish();
+        if !claims.base.is_empty() {
+            return Err(crate::region_sidecar::RegionSidecarError::InvalidProof);
+        }
+        Ok((output, claims.c1))
     }
 
     pub fn commitment_root(&self) -> &'a FlatDigestExpr {
@@ -3060,13 +3366,7 @@ pub fn verify_opening_batch_quirky_direct_c1_trace_region(
             b,
             &ExtExpr::constant(F256::from_base(F128::new(claim.k_skip as u64, 0))),
         );
-        let flattened = flatten_ext_lanes(&claim.x_rest);
-        let pinned = pin_transcript_constant_coordinates(b, &flattened);
-        let transcript_rest = pinned
-            .chunks_exact(2)
-            .map(|coordinates| ExtExpr::new(coordinates[0].clone(), coordinates[1].clone()))
-            .collect::<Vec<_>>();
-        channel.observe_f256_slice(b, &transcript_rest);
+        observe_pinned_c1_point(b, channel, &claim.x_rest);
         channel.observe_f256(b, &claim.value);
     }
     let gammas = (0..claims.len())
@@ -4132,7 +4432,7 @@ fn canonical_zero_merkle_path(
     depth: usize,
     version: noid_poseidon2b::native::ProofNodeHashVersion,
 ) -> (Vec<Hash>, Hash) {
-    let leaf = merkle::hash_leaf(&vec![0u8; lanes * 16]);
+    let leaf = merkle::hash_leaf_with_version(&vec![0u8; lanes * 16], version);
     let mut carried = leaf;
     let mut path = Vec::with_capacity(depth);
     for _ in 0..depth {
@@ -4147,7 +4447,7 @@ fn canonical_zero_c1_merkle_path(
     depth: usize,
     version: noid_poseidon2b::native::ProofNodeHashVersion,
 ) -> (Vec<Hash>, Hash) {
-    let leaf = merkle::hash_leaf(&vec![0u8; elements * 32]);
+    let leaf = merkle::hash_leaf_with_version(&vec![0u8; elements * 32], version);
     let mut carried = leaf;
     let mut path = Vec::with_capacity(depth);
     for _ in 0..depth {
@@ -4168,7 +4468,11 @@ pub(crate) fn shape_only_field_r1cs_proof_c1(
     let log_batch_size = pcs_params.log_batch_size;
     let log_dim = log_msg_len - log_batch_size;
     let k_code = log_dim + pcs_params.log_inv_rate;
-    let arities = compute_fri_arities(log_dim);
+    let arities = pcs::compute_c1_fri_arities(
+        log_dim,
+        pcs_params.log_inv_rate,
+        pcs_params.node_hash_version(),
+    );
     let (num_fri_commits, tail_layout) = pcs::fri_commit_layout(k_code, &arities);
     let first_arity = arities.first().copied().unwrap_or(0);
     let n_queries = default_fri_queries(pcs_params.log_dim(), pcs_params.log_inv_rate);
@@ -4294,6 +4598,56 @@ pub(crate) fn patch_shape_only_query_positions_c1(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batched_tail_queries_preserve_values_and_reject_a_wrong_claim() {
+        fn build(len: usize, batched: bool, wrong: bool) -> (usize, bool) {
+            let mut builder = FieldR1csBuilder::new();
+            let contents: Vec<_> = (0..len)
+                .map(|i| F256::new(F128::new(i as u64 + 13, 57), F128::new(89, i as u64 + 144)))
+                .collect();
+            let table: Vec<_> = contents
+                .iter()
+                .map(|&value| alloc_f256(&mut builder, value))
+                .collect();
+            let queries: Vec<_> = (0..133)
+                .map(|i| {
+                    let address = if i % 9 == 0 { 0 } else { (i * 13 + 19) % len };
+                    let bits = (0..len.ilog2())
+                        .map(|bit| LinExpr::from_wire(builder.alloc_bool(address >> bit & 1 == 1)))
+                        .collect::<Vec<_>>();
+                    let mut expected = contents[address];
+                    if wrong && i == 11 {
+                        expected += F256::ONE;
+                    }
+                    (bits, alloc_f256(&mut builder, expected))
+                })
+                .collect();
+            if batched {
+                let views: Vec<_> = queries
+                    .iter()
+                    .map(|(bits, value)| (bits.as_slice(), value.clone()))
+                    .collect();
+                bind_batched_tail_queries(&mut builder, &table, &views);
+            } else {
+                for (bits, expected) in &queries {
+                    let actual = evaluate_slice_ext_at_base_trace(&mut builder, &table, bits);
+                    pin_eq_ext(&mut builder, &actual, expected);
+                }
+            }
+            let (matrix, witness) = builder.build();
+            (matrix.useful_rows, matrix.satisfies(&witness))
+        }
+        for len in [512, 1024] {
+            let (baseline, direct) = build(len, false, false);
+            let (batched, accepted) = build(len, true, false);
+            let (wrong_rows, wrong) = build(len, true, true);
+            assert!(direct && accepted && !wrong);
+            assert_eq!(batched, wrong_rows);
+            assert!(batched < baseline);
+            println!("tail={len} direct_rows={baseline} batched_rows={batched}");
+        }
+    }
     use noid_ivc_core::challenger::{fs_pack_bytes_lanes, Challenger, FsLaneChallenger};
     use noid_ivc_core::deep_chain::schedule::{compile_duplex, DuplexLayout};
     use noid_ivc_core::field_circuit::{f128_to_u128, FsChannelUnionRecorder};

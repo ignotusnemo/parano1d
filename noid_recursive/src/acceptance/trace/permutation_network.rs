@@ -12,7 +12,7 @@
 
 use std::collections::VecDeque;
 
-use super::{mul, FieldR1csBuilder, LinExpr};
+use super::{FieldR1csBuilder, LinExpr};
 
 enum BenesConfig {
     Leaf,
@@ -34,14 +34,28 @@ pub fn route_permutation_network(
     rows: Vec<Vec<LinExpr>>,
     permutation: &[usize],
 ) -> Vec<Vec<LinExpr>> {
+    let payload_rows = rows.len();
+    route_permutation_prefix(b, rows, permutation, payload_rows)
+}
+
+/// Route the first lane of every row. The remaining lanes are observable
+/// only in the first `payload_rows` outputs. Liveness checks on all output
+/// rows can therefore establish the size of the selected prefix.
+pub fn route_permutation_prefix(
+    b: &mut FieldR1csBuilder,
+    rows: Vec<Vec<LinExpr>>,
+    permutation: &[usize],
+    payload_rows: usize,
+) -> Vec<Vec<LinExpr>> {
     assert!(!rows.is_empty());
     assert!(rows.len().is_power_of_two());
     assert_eq!(rows.len(), permutation.len());
+    assert!(payload_rows <= rows.len());
     let width = rows[0].len();
     assert!(width > 0);
     assert!(rows.iter().all(|row| row.len() == width));
     let config = route_config(permutation);
-    apply_config(b, rows, &config)
+    apply_config(b, rows, &config, payload_rows)
 }
 
 fn route_config(permutation: &[usize]) -> BenesConfig {
@@ -134,17 +148,28 @@ fn route_config(permutation: &[usize]) -> BenesConfig {
 
 fn apply_config(
     b: &mut FieldR1csBuilder,
-    rows: Vec<Vec<LinExpr>>,
+    mut rows: Vec<Vec<LinExpr>>,
     config: &BenesConfig,
+    payload_rows: usize,
 ) -> Vec<Vec<LinExpr>> {
     match config {
         BenesConfig::Leaf => {
             assert_eq!(rows.len(), 1);
+            if payload_rows == 0 {
+                rows[0].truncate(1);
+            }
             rows
         }
         BenesConfig::Switch(switch) => {
             assert_eq!(rows.len(), 2);
-            let (left, right) = conditional_switch(b, &rows[0], &rows[1], *switch);
+            let (left, right) = conditional_switch(
+                b,
+                &rows[0],
+                &rows[1],
+                *switch,
+                payload_rows > 0,
+                payload_rows > 1,
+            );
             vec![left, right]
         }
         BenesConfig::Node {
@@ -158,20 +183,39 @@ fn apply_config(
             assert_eq!(last.len(), half);
             let mut upper_rows = Vec::with_capacity(half);
             let mut lower_rows = Vec::with_capacity(half);
+            // Either input of a final switch can reach a retained payload.
+            // Every entrance to a half-network with such an exit needs all lanes.
+            let child_payload_rows = payload_rows.div_ceil(2);
+            let keep_input_payload = child_payload_rows > 0;
             for (pair, switch) in rows.chunks_exact(2).zip(first.iter().copied()) {
-                let (up, down) = conditional_switch(b, &pair[0], &pair[1], switch);
+                let (up, down) = conditional_switch(
+                    b,
+                    &pair[0],
+                    &pair[1],
+                    switch,
+                    keep_input_payload,
+                    keep_input_payload,
+                );
                 upper_rows.push(up);
                 lower_rows.push(down);
             }
-            let upper_rows = apply_config(b, upper_rows, upper);
-            let lower_rows = apply_config(b, lower_rows, lower);
+            let upper_rows = apply_config(b, upper_rows, upper, child_payload_rows);
+            let lower_rows = apply_config(b, lower_rows, lower, child_payload_rows);
             let mut output = Vec::with_capacity(rows.len());
-            for ((up, down), switch) in upper_rows
+            for (pair, ((up, down), switch)) in upper_rows
                 .into_iter()
                 .zip(lower_rows)
                 .zip(last.iter().copied())
+                .enumerate()
             {
-                let (even, odd) = conditional_switch(b, &up, &down, switch);
+                let (even, odd) = conditional_switch(
+                    b,
+                    &up,
+                    &down,
+                    switch,
+                    2 * pair < payload_rows,
+                    2 * pair + 1 < payload_rows,
+                );
                 output.push(even);
                 output.push(odd);
             }
@@ -185,17 +229,28 @@ fn conditional_switch(
     left: &[LinExpr],
     right: &[LinExpr],
     native_switch: bool,
+    left_payload: bool,
+    right_payload: bool,
 ) -> (Vec<LinExpr>, Vec<LinExpr>) {
     assert_eq!(left.len(), right.len());
-    let switch = LinExpr::from_wire(b.alloc_bool(native_switch));
-    left.iter()
-        .zip(right)
-        .map(|(a, c)| {
-            let delta = a.add(c);
-            let selected_delta = mul(b, &switch, &delta);
-            (a.add(&selected_delta), c.add(&selected_delta))
-        })
-        .unzip()
+    let switch = b.alloc_bool(native_switch);
+    let mut left_out = Vec::with_capacity(if left_payload { left.len() } else { 1 });
+    let mut right_out = Vec::with_capacity(if right_payload { right.len() } else { 1 });
+    let width = if left_payload || right_payload {
+        left.len()
+    } else {
+        1
+    };
+    for (lane, (a, c)) in left.iter().zip(right).take(width).enumerate() {
+        let selected_delta = b.switch_delta(switch, a, c);
+        if lane == 0 || left_payload {
+            left_out.push(a.add(&selected_delta));
+        }
+        if lane == 0 || right_payload {
+            right_out.push(c.add(&selected_delta));
+        }
+    }
+    (left_out, right_out)
 }
 
 #[cfg(test)]
@@ -265,5 +320,56 @@ mod tests {
         assert_eq!(identity.statement_digest(), reverse.statement_digest());
         assert_eq!(identity.useful_rows, reverse.useful_rows);
         assert_eq!(flat_of(Block128::from(1u128)), F128::ONE);
+    }
+
+    #[test]
+    fn prefix_routing_retains_every_live_lane_with_a_fixed_smaller_matrix() {
+        let mut digests = [None; 5];
+        let mut rows = [0; 5];
+        let mut permutation = vec![0, 1, 2, 3];
+        loop {
+            let mut original = [0; 4];
+            for (input, &output) in permutation.iter().enumerate() {
+                original[output] = input;
+            }
+            for payload in 0..=4 {
+                let exercise = |b: &mut FieldR1csBuilder| {
+                    let input = (0..4)
+                        .map(|r| {
+                            (0..3)
+                                .map(|c| alloc_block(b, Block128::from((3 * r + c) as u128)))
+                                .collect()
+                        })
+                        .collect();
+                    let output = route_permutation_prefix(b, input, &permutation, payload);
+                    for (i, row) in output.iter().enumerate() {
+                        assert_eq!(row.len(), if i < payload { 3 } else { 1 });
+                        for (j, value) in row.iter().enumerate() {
+                            assert_eq!(
+                                value.eval(b.values()),
+                                flat_of(Block128::from((3 * original[i] + j) as u128))
+                            );
+                        }
+                    }
+                };
+                let mut b = FieldR1csBuilder::new();
+                exercise(&mut b);
+                let (matrix, witness) = b.build();
+                assert!(matrix.satisfies(&witness));
+                let mut b = FieldR1csBuilder::new_witness_only();
+                exercise(&mut b);
+                let (witness_rows, rebuilt) = b.build_witness_only();
+                assert_eq!(witness_rows, matrix.useful_rows);
+                assert_eq!(rebuilt, witness);
+                let digest = matrix.statement_digest();
+                assert_eq!(*digests[payload].get_or_insert(digest), digest);
+                rows[payload] = matrix.useful_rows;
+            }
+            if !next_permutation(&mut permutation) {
+                break;
+            }
+        }
+        assert!(rows[2] < rows[4]);
+        assert!(rows[0] < rows[2]);
     }
 }

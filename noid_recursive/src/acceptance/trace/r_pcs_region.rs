@@ -235,6 +235,7 @@ pub(crate) struct HistoryStepParentGeometry {
     carrier: HistoryStepPcsCarrierGeometry,
     child_layouts: Vec<DuplexLayout>,
     r_prev_layouts: Vec<DuplexLayout>,
+    extra_layouts: Vec<DuplexLayout>,
     selected_recording_blocks: Vec<Vec<(DuplexLayout, usize)>>,
     rec_w_log: usize,
     vk_template: std::sync::OnceLock<ParentVkTemplate>,
@@ -314,6 +315,7 @@ impl HistoryStepParentGeometry {
             carrier,
             child_layouts,
             r_prev_layouts,
+            extra_layouts: Vec::new(),
             selected_recording_blocks,
             rec_w_log,
             vk_template: std::sync::OnceLock::new(),
@@ -364,6 +366,24 @@ impl HistoryStepParentGeometry {
         )
     }
 
+    #[cfg(feature = "research-binary-hash")]
+    pub(crate) fn single_with_recordings(
+        parent_params: &PcsParams,
+        layouts: &[DuplexLayout],
+    ) -> Result<Self, RegionSidecarError> {
+        if !(2..=4).contains(&layouts.len()) || layouts.iter().any(|layout| layout.slots.is_empty())
+        {
+            return Err(RegionSidecarError::UnsupportedVkShape);
+        }
+        let mut geometry = Self::single(parent_params, layouts[0].clone(), layouts[1].clone())?;
+        let layout_refs: Vec<_> = layouts.iter().collect();
+        let (offsets, w_log) = pack_recording_only_blocks(&layout_refs);
+        geometry.extra_layouts = layouts[2..].to_vec();
+        geometry.selected_recording_blocks = vec![layouts.iter().cloned().zip(offsets).collect()];
+        geometry.rec_w_log = w_log;
+        Ok(geometry)
+    }
+
     pub(crate) fn child_layout(&self, slot: usize) -> Option<&DuplexLayout> {
         self.child_layouts.get(slot)
     }
@@ -394,10 +414,12 @@ impl HistoryStepParentGeometry {
         &self,
         children: &[LayoutRecordedChannel],
         r_prev: &[LayoutRecordedChannel],
+        extra: &[LayoutRecordedChannel],
         active_slot: usize,
     ) -> Result<DuplexUnion, RegionSidecarError> {
         if children.len() != self.tier_count()
             || r_prev.len() != self.tier_count()
+            || extra.len() != self.extra_layouts.len()
             || active_slot >= self.tier_count()
         {
             return Err(RegionSidecarError::UnsupportedVkShape);
@@ -416,23 +438,20 @@ impl HistoryStepParentGeometry {
         {
             return Err(RegionSidecarError::UnsupportedVkShape);
         }
-        let specs = [
-            (
-                &children[active_slot].layout,
-                children[active_slot].data_flat.as_slice(),
-            ),
-            (
-                &r_prev[active_slot].layout,
-                r_prev[active_slot].data_flat.as_slice(),
-            ),
-        ]
-        .into_iter()
-        .map(|(layout, data)| RecordingSpec {
-            layout: layout.clone(),
-            iv_flat: FsChannelUnionRecorder::capacity_iv_flat_c1(),
-            data,
-        })
-        .collect::<Vec<_>>();
+        for (recording, layout) in extra.iter().zip(&self.extra_layouts) {
+            if &recording.layout != layout || recording.data_flat.len() != layout.n_data {
+                return Err(RegionSidecarError::UnsupportedVkShape);
+            }
+        }
+        let specs = [&children[active_slot], &r_prev[active_slot]]
+            .into_iter()
+            .chain(extra)
+            .map(|recording| RecordingSpec {
+                layout: recording.layout.clone(),
+                data: &recording.data_flat,
+                iv_flat: FsChannelUnionRecorder::capacity_iv_flat_c1(),
+            })
+            .collect::<Vec<_>>();
         Ok(build_recording_only_duplex_union(&specs))
     }
 
@@ -1148,6 +1167,7 @@ pub(crate) struct HistoryStepParentColumns {
     u_rec: DuplexUnion,
     child_scratches: Vec<LayoutRecordedChannel>,
     r_prev_scratches: Vec<LayoutRecordedChannel>,
+    extra_scratches: Vec<LayoutRecordedChannel>,
     active_slot: usize,
     vk: LinkRegionSidecarVk,
 }
@@ -1228,7 +1248,7 @@ fn allocate_selected_recording_columns(
     let mut slots = BTreeMap::new();
     for column in 0..6 {
         while b.num_wires() % block != 0 {
-            b.alloc_f128(F128::ZERO);
+            b.alloc_zero_padding();
         }
         let index = b.num_wires() / block;
         for (offset, &value) in columns[column].iter().enumerate() {
@@ -1258,6 +1278,26 @@ pub(crate) fn prepare_history_step_parent_columns(
     child_recordings: Vec<LayoutRecordedChannel>,
     r_prev_recordings: Vec<LayoutRecordedChannel>,
 ) -> Result<HistoryStepParentColumns, RegionSidecarError> {
+    prepare_history_step_parent_columns_with_recordings(
+        b,
+        proofs,
+        active_slot,
+        geometry,
+        child_recordings,
+        r_prev_recordings,
+        Vec::new(),
+    )
+}
+
+pub(crate) fn prepare_history_step_parent_columns_with_recordings(
+    b: &mut FieldR1csBuilder,
+    proofs: &[RPcsProof<'_>],
+    active_slot: usize,
+    geometry: &HistoryStepParentGeometry,
+    child_recordings: Vec<LayoutRecordedChannel>,
+    r_prev_recordings: Vec<LayoutRecordedChannel>,
+    extra_recordings: Vec<LayoutRecordedChannel>,
+) -> Result<HistoryStepParentColumns, RegionSidecarError> {
     if proofs.len() != geometry.tier_count() || active_slot >= geometry.tier_count() {
         return Err(RegionSidecarError::BadVk);
     }
@@ -1266,7 +1306,12 @@ pub(crate) fn prepare_history_step_parent_columns(
         &geometry.carrier,
         &[active_slot],
     )?;
-    let u_rec = geometry.recording_union(&child_recordings, &r_prev_recordings, active_slot)?;
+    let u_rec = geometry.recording_union(
+        &child_recordings,
+        &r_prev_recordings,
+        &extra_recordings,
+        active_slot,
+    )?;
     let slices_a = std::array::from_fn(|column| {
         alloc_column_slice_values_only(b, &asm.u_a.committed[column], asm.u_a.w_log)
     });
@@ -1304,12 +1349,12 @@ pub(crate) fn prepare_history_step_parent_columns(
     };
 
     let vk = geometry.vk_from_slices(slices_a, slices_b, slices_rec, selector_slice)?;
-    vk.leaf_a()
-        .check_recording_free_union_certified_c1(&asm.u_a)?;
-    if vk.leaf_a().descriptor() != &asm.leaf_descriptor
-        || vk.path_b().w_log() != asm.w_log_b
-        || vk.path_b().block_log() != asm.block_log_b
-        || vk.path_b().families() != asm.path_families.as_slice()
+    let (leaf, path) = vk.pcs().ok_or(RegionSidecarError::UnsupportedVkShape)?;
+    leaf.check_recording_free_union_certified_c1(&asm.u_a)?;
+    if leaf.descriptor() != &asm.leaf_descriptor
+        || path.w_log() != asm.w_log_b
+        || path.block_log() != asm.block_log_b
+        || path.families() != asm.path_families.as_slice()
     {
         return Err(RegionSidecarError::UnsupportedVkShape);
     }
@@ -1328,6 +1373,7 @@ pub(crate) fn prepare_history_step_parent_columns(
         u_rec,
         child_scratches: child_recordings,
         r_prev_scratches: r_prev_recordings,
+        extra_scratches: extra_recordings,
         active_slot,
         vk,
     })
@@ -1526,6 +1572,77 @@ fn pin_selected_recording_role(
     Ok(())
 }
 
+/// Bind every absorbed and squeezed lane to the circuit replay. State PCS
+/// Merkle paths are staged and checked by the separate shared compression
+/// algebra, so these Link columns carry the transcripts only.
+#[cfg(feature = "research-binary-hash")]
+pub(crate) fn prepare_recording_parent_region(
+    b: &mut FieldR1csBuilder,
+    recorded: &[&FsRecordedChannel],
+) -> Result<HistoryStepParentRegionPreparation, RegionSidecarError> {
+    use crate::acceptance::history_step::capture_scratch_recording;
+
+    if !(2..=3).contains(&recorded.len()) {
+        return Err(RegionSidecarError::UnsupportedVkShape);
+    }
+    let scratches = recorded
+        .iter()
+        .map(|recording| capture_scratch_recording(recording, b))
+        .collect::<Vec<_>>();
+    if scratches
+        .iter()
+        .any(|scratch| scratch.layout.slots.is_empty())
+    {
+        return Err(RegionSidecarError::UnsupportedVkShape);
+    }
+    let specs = scratches
+        .iter()
+        .map(|scratch| RecordingSpec {
+            layout: scratch.layout.clone(),
+            data: &scratch.data_flat,
+            iv_flat: FsChannelUnionRecorder::capacity_iv_flat_c1(),
+        })
+        .collect::<Vec<_>>();
+    let union = build_recording_only_duplex_union(&specs);
+    let (slices, mut slots) = allocate_selected_recording_columns(
+        b,
+        &union.committed,
+        union.w_log,
+        std::slice::from_ref(&union.rec_blocks),
+    );
+    let rec = RecordingDuplexRegionVk::new_fixed(
+        link_recordings_purpose(),
+        union.w_log,
+        slices,
+        union.rec_blocks.clone(),
+    )?;
+    for (role, (scratch, recording)) in scratches.iter().zip(recorded).enumerate() {
+        pin_selected_recording_role(
+            b,
+            "shared State predecessor",
+            std::slice::from_ref(scratch),
+            std::slice::from_ref(*recording),
+            &rec,
+            &[LinExpr::constant(F128::ONE)],
+            0,
+            role,
+            &union,
+            &slices,
+            role,
+            &mut slots,
+        )?;
+    }
+    if !slots.is_empty() {
+        return Err(RegionSidecarError::UnsupportedVkShape);
+    }
+    let vk = LinkRegionSidecarVk::new_recordings(rec)?;
+    let input = LinkRegionProverInput::new_recordings(
+        &vk,
+        RegionWalkEndpoints::new(union.s0, union.s_out),
+    )?;
+    Ok(HistoryStepParentRegionPreparation { vk, input })
+}
+
 fn checked_pcs_binding_groups(
     b: &mut FieldR1csBuilder,
     trees: &[Vec<TreeInfo>],
@@ -1572,6 +1689,7 @@ pub(crate) fn finalize_history_step_parent_region(
         arm_selectors,
         recorded_children,
         recorded_r_prev,
+        &[],
         false,
     )
 }
@@ -1591,7 +1709,30 @@ pub(crate) fn finalize_shared_history_step_parent_region(
         arm_selectors,
         recorded_children,
         recorded_r_prev,
+        &[],
         true,
+    )
+}
+
+#[cfg(feature = "research-binary-hash")]
+pub(crate) fn finalize_history_step_parent_region_with_recordings(
+    b: &mut FieldR1csBuilder,
+    columns: HistoryStepParentColumns,
+    obligations: &[PcsWalkObligations],
+    arm_selectors: &[LinExpr],
+    recorded_children: &[FsRecordedChannel],
+    recorded_r_prev: &[FsRecordedChannel],
+    extra_recordings: &[&FsRecordedChannel],
+) -> Result<HistoryStepParentRegionPreparation, RegionSidecarError> {
+    finalize_history_step_parent_region_inner(
+        b,
+        columns,
+        obligations,
+        arm_selectors,
+        recorded_children,
+        recorded_r_prev,
+        extra_recordings,
+        false,
     )
 }
 
@@ -1602,6 +1743,7 @@ fn finalize_history_step_parent_region_inner(
     arm_selectors: &[LinExpr],
     recorded_children: &[FsRecordedChannel],
     recorded_r_prev: &[FsRecordedChannel],
+    extra_recordings: &[&FsRecordedChannel],
     coalesce: bool,
 ) -> Result<HistoryStepParentRegionPreparation, RegionSidecarError> {
     let HistoryStepParentColumns {
@@ -1614,11 +1756,14 @@ fn finalize_history_step_parent_region_inner(
         u_rec,
         child_scratches,
         r_prev_scratches,
+        extra_scratches,
         active_slot,
         vk,
     } = columns;
     if recorded_children.len() != child_scratches.len()
         || recorded_r_prev.len() != r_prev_scratches.len()
+        || extra_recordings.len() != extra_scratches.len()
+        || (!extra_recordings.is_empty() && arm_selectors.len() != 1)
         || obligations.len() != asm.all_trees.len()
         || arm_selectors.len() != asm.all_trees.len()
     {
@@ -1770,6 +1915,23 @@ fn finalize_history_step_parent_region_inner(
         1,
         &mut recording_constraint_slots,
     )?;
+    for (index, (scratch, recording)) in extra_scratches.iter().zip(extra_recordings).enumerate() {
+        let role = index + 2;
+        pin_selected_recording_role(
+            b,
+            "walk L-C single parent transcript",
+            std::slice::from_ref(scratch),
+            std::slice::from_ref(*recording),
+            vk.rec_c(),
+            arm_selectors,
+            active_slot,
+            role,
+            &u_rec,
+            &slices_rec,
+            role,
+            &mut recording_constraint_slots,
+        )?;
+    }
     if !recording_constraint_slots.is_empty() {
         return Err(RegionSidecarError::UnsupportedVkShape);
     }
@@ -1902,18 +2064,17 @@ mod tests {
             .unwrap();
         assert_eq!(rebuilt, cached);
         assert_eq!(rebuilt.transcript_digest(), cached.transcript_digest());
-        let mut wrong_leaf = *single_vk.leaf_a().slices();
+        let mut wrong_leaf = *single_vk.pcs().unwrap().0.slices();
         wrong_leaf[1].index += 1;
         assert!(single
             .vk_from_slices(
                 wrong_leaf,
-                *single_vk.path_b().slices(),
+                *single_vk.pcs().unwrap().1.slices(),
                 *single_vk.rec_c().slices(),
                 single.vk_template.get().unwrap().selector,
             )
             .is_err());
         assert_eq!(single.canonical_vk(&spec).unwrap(), single_vk);
-
         let legacy_vk = legacy.canonical_vk(&spec).unwrap();
         assert_ne!(single_vk.transcript_digest(), legacy_vk.transcript_digest());
         assert!(single_vk.rec_c().selected_block(1, 0).is_none());
@@ -1927,6 +2088,7 @@ mod tests {
             .recording_union(
                 std::slice::from_ref(&recording),
                 std::slice::from_ref(&recording),
+                &[],
                 0,
             )
             .unwrap();
@@ -1935,6 +2097,7 @@ mod tests {
             .recording_union(
                 std::slice::from_ref(&recording),
                 std::slice::from_ref(&recording),
+                &[],
                 1
             )
             .is_err());
@@ -1977,9 +2140,9 @@ mod tests {
         let vk = geometry
             .canonical_vk(&spec)
             .expect("canonical HistoryStep parent sidecar VK");
-        assert_eq!(vk.leaf_a().w_log(), 14);
-        assert_eq!(vk.path_b().w_log(), 13);
-        assert_eq!(vk.path_b().block_log(), 13);
+        assert_eq!(vk.pcs().unwrap().0.w_log(), 14);
+        assert_eq!(vk.pcs().unwrap().1.w_log(), 13);
+        assert_eq!(vk.pcs().unwrap().1.block_log(), 13);
     }
 
     #[test]
@@ -2010,7 +2173,7 @@ mod tests {
         .expect("two-arm C1 recording geometry");
         for active in 0..2 {
             let union = geometry
-                .recording_union(&recordings[..2], &recordings[2..], active)
+                .recording_union(&recordings[..2], &recordings[2..], &[], active)
                 .expect("selected C1 recordings-only union");
             for (union_role, recording_index) in [active, active + 2].into_iter().enumerate() {
                 assert_eq!(

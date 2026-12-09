@@ -82,10 +82,11 @@ fn weighted(
     selectors: &[LinExpr],
     values: impl IntoIterator<Item = LinExpr>,
 ) -> LinExpr {
-    selectors
-        .iter()
-        .zip(values)
-        .fold(LinExpr::zero(), |sum, (s, v)| sum.add(&mul(b, s, &v)))
+    let mut sum = LinExpr::zero();
+    for (selector, value) in selectors.iter().zip(values) {
+        sum.add_assign(&mul(b, selector, &value));
+    }
+    sum
 }
 
 /// The shared action table binds all roots, types, body ordinals and State

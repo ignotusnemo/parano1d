@@ -1058,7 +1058,7 @@ struct PreparedParentReplay {
     r_prev_recordings: Vec<LayoutRecordedChannel>,
 }
 
-pub(super) fn capture_scratch_recording(
+pub(crate) fn capture_scratch_recording(
     recording: &RecordedChannel,
     builder: &FieldR1csBuilder,
 ) -> LayoutRecordedChannel {
@@ -1766,21 +1766,43 @@ pub(super) fn allocate_deferred_history_step_io(
     values: &[F128],
     block_accumulator: usize,
 ) -> (Vec<LinExpr>, DeferredHistoryStepIo) {
+    let (cells, seal, _) =
+        allocate_deferred_history_step_io_and_range(builder, spec, values, block_accumulator, 0..0);
+    (cells, seal)
+}
+
+pub(super) fn allocate_deferred_history_step_io_and_range(
+    builder: &mut FieldR1csBuilder,
+    spec: &PublicIoSpec,
+    values: &[F128],
+    block_accumulator: usize,
+    extra: std::ops::Range<usize>,
+) -> (
+    Vec<LinExpr>,
+    DeferredHistoryStepIo,
+    Vec<DeferredWitnessSlot>,
+) {
     assert_eq!(values.len(), spec.io_len);
     let base = spec.io_slice.start();
     while builder.num_wires() < base {
-        builder.alloc_f128(F128::ZERO);
+        builder.alloc_zero_padding();
     }
 
     let mut tip_0 = None;
     let mut tip_1 = None;
     let mut epoch_0 = None;
     let mut epoch_1 = None;
+    let mut additional = Vec::with_capacity(extra.len());
     let cells = values
         .iter()
         .copied()
         .enumerate()
         .map(|(index, value)| {
+            if extra.contains(&index) {
+                let (wire, slot) = builder.alloc_deferred_f128(value);
+                additional.push(slot);
+                return LinExpr::from_wire(wire);
+            }
             let relative = index.checked_sub(block_accumulator);
             let slot = match relative {
                 Some(1) => &mut tip_0,
@@ -1806,6 +1828,7 @@ pub(super) fn allocate_deferred_history_step_io(
                 epoch_1.expect("HistoryStep IO has epoch lane one"),
             ],
         },
+        additional,
     )
 }
 

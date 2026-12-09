@@ -41,6 +41,7 @@ use super::trace::flat_of;
 use super::trace::self_verify::flat_digest_lanes;
 use crate::accumulator::{ChainAccumulator, CHAIN_ACCUMULATOR_LANES};
 
+mod resident_identity;
 pub mod retirement;
 
 pub const ACC_LANES: usize = CHAIN_ACCUMULATOR_LANES;
@@ -71,6 +72,25 @@ pub enum HistoryStepMatrixLease {
 }
 
 impl HistoryStepMatrixLease {
+    #[cfg(all(feature = "research-wide-state", feature = "research-binary-hash"))]
+    pub(crate) unsafe fn read_build_authenticated_resident(
+        canonical: &[u8],
+        seal: noid_ivc_core::field_r1cs::BuildAuthenticatedFieldR1csSeal,
+    ) -> Result<Arc<FieldR1cs>, noid_ivc_core::field_r1cs::FieldR1csArtifactError> {
+        // SAFETY: the caller passes the immutable payload that minted the seal.
+        unsafe { resident_identity::read_build_authenticated(canonical, seal) }
+    }
+
+    #[cfg(all(feature = "research-wide-state", feature = "research-binary-hash"))]
+    pub(crate) fn read_authenticated_resident(
+        reader: &mut impl std::io::Read,
+        shape: FieldShape,
+        expected: [u8; 32],
+        max_bytes: usize,
+    ) -> Result<Arc<FieldR1cs>, noid_ivc_core::field_r1cs::FieldR1csArtifactError> {
+        resident_identity::read_authenticated(reader, shape, expected, max_bytes)
+    }
+
     pub fn resident(matrix: FieldR1cs) -> Self {
         Self::Resident(Arc::new(matrix))
     }
@@ -94,11 +114,12 @@ impl HistoryStepMatrixLease {
     }
 
     /// Return the structurally authenticated statement identity. The resident
-    /// path hashes its actual rows; compact values were minted only by a full
-    /// canonical scan or the executable's paired release-build seal.
+    /// path hashes its actual rows and reuses that result only while the exact
+    /// immutable Arc remains live. Compact values were minted by a canonical
+    /// scan or the executable's paired release-build seal.
     pub fn statement_digest(&self) -> [u8; 32] {
         match self {
-            Self::Resident(matrix) => matrix.structural_statement_digest(),
+            Self::Resident(matrix) => resident_identity::digest(matrix),
             Self::Compact(matrix) => matrix.statement_digest(),
         }
     }

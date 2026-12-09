@@ -19,6 +19,20 @@ pub(crate) fn row_ledger_mark(
 ) {
     if std::env::var_os("NOID_ROW_LEDGER").is_some() {
         let now = builder.num_wires();
+        if std::env::var_os("NOIDH_ASSEMBLY_LEDGER").is_some() {
+            static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            let elapsed = START.get_or_init(std::time::Instant::now).elapsed();
+            let fields = builder.values()[*last..now]
+                .iter()
+                .filter(|&&v| {
+                    v != noid_ivc_core::field::F128::ZERO && v != noid_ivc_core::field::F128::ONE
+                })
+                .count();
+            eprintln!(
+                "[assembly-ledger] ms={:.3} from={} through={now} nonzero_nonone={fields} label={label}",
+                elapsed.as_secs_f64() * 1000., *last,
+            );
+        }
         eprintln!(
             "[ledger] {label:<32} +{:>9}  (total {:>9})",
             now - *last,

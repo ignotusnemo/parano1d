@@ -161,6 +161,8 @@ fn build_split_duplex_union(
     prefix_layout: DuplexLayout,
     iv_flat: [F128; 2],
     data: &[Vec<F128>],
+    ghost_slots: &[bool],
+    reuse_ghost_trace: bool,
 ) -> SplitDuplexBuild {
     let prefix_slots = prefix_layout.slots.len();
     assert!(
@@ -193,9 +195,24 @@ fn build_split_duplex_union(
         std::array::from_fn(|_| vec![F128::ZERO; data.len() * tail_slots]);
     let mut prefix_state: [Vec<F128>; 4] = std::array::from_fn(|_| vec![F128::ZERO; data.len()]);
     let mut challenges = Vec::with_capacity(data.len());
+    assert_eq!(ghost_slots.len(), data.len());
+    let ghost_columns = if reuse_ghost_trace {
+        ghost_slots
+            .iter()
+            .position(|&is_ghost| is_ghost)
+            .map(|tx| build_duplex_columns(full_layout, iv_flat, &data[tx], full_log))
+    } else {
+        None
+    };
 
     for (tx, stream) in data.iter().enumerate() {
-        let columns = build_duplex_columns(full_layout, iv_flat, stream, full_log);
+        let live_columns;
+        let columns = if let Some(ghost) = ghost_columns.as_ref().filter(|_| ghost_slots[tx]) {
+            ghost
+        } else {
+            live_columns = build_duplex_columns(full_layout, iv_flat, stream, full_log);
+            &live_columns
+        };
         let prefix_base = tx * prefix_slots;
         let tail_base = tx * tail_slots;
         for lane in 0..2 {
@@ -219,7 +236,7 @@ fn build_split_duplex_union(
                 .copy_from_slice(&columns.s_out[lane][prefix_slots..full_layout.slots.len()]);
             prefix_state[lane][tx] = columns.c[lane][prefix_slots - 1];
         }
-        challenges.push(columns.challenges);
+        challenges.push(columns.challenges.clone());
     }
 
     SplitDuplexBuild {
@@ -374,9 +391,12 @@ pub(super) fn build_selected_zk_authorization_region_draft(
     let mut owner_streams = Vec::with_capacity(geometry.auth_tiles);
     let mut main_streams = Vec::with_capacity(geometry.auth_tiles);
     let mut ghost_streams: Option<(Vec<F128>, Vec<F128>)> = None;
+    let mut ghost_slots = Vec::with_capacity(geometry.auth_tiles);
     for tx in 0..batch.len() {
         let entry = batch.entry_for_slot(tx);
-        if std::ptr::eq(entry, batch.ghost_entry()) {
+        let is_ghost = std::ptr::eq(entry, batch.ghost_entry());
+        ghost_slots.push(is_ghost);
+        if is_ghost {
             if ghost_streams.is_none() {
                 ghost_streams = Some(build_dynamic_streams(tx, entry)?);
             }
@@ -392,9 +412,33 @@ pub(super) fn build_selected_zk_authorization_region_draft(
         }
     }
 
-    let owner_split =
-        build_split_duplex_union(&owner_layout, owner_sidecar_layout, iv, &owner_streams);
-    let main_split = build_split_duplex_union(&main_layout, main_sidecar_layout, iv, &main_streams);
+    let reuse_ghost_trace = !cfg!(feature = "research-typed-state")
+        || std::env::var_os("NOIDH_AUTH_DUPLEX_SERIAL_REFERENCE").is_none();
+    let owner_split = || {
+        build_split_duplex_union(
+            &owner_layout,
+            owner_sidecar_layout,
+            iv,
+            &owner_streams,
+            &ghost_slots,
+            reuse_ghost_trace,
+        )
+    };
+    let main_split = || {
+        build_split_duplex_union(
+            &main_layout,
+            main_sidecar_layout,
+            iv,
+            &main_streams,
+            &ghost_slots,
+            reuse_ghost_trace,
+        )
+    };
+    let (owner_split, main_split) = if reuse_ghost_trace {
+        rayon::join(owner_split, main_split)
+    } else {
+        (owner_split(), main_split())
+    };
     let owner_union = owner_split.prefix;
     let main_union = main_split.prefix;
     // The unions own their reconstructed columns; the per-tile absorbed-data
@@ -662,8 +706,10 @@ fn build_wallet_columns(
         );
     }
 
+    let wallet_fill_started = std::time::Instant::now();
     fill_wallet_columns_parallel(
         batch,
+        hash_version,
         WalletColumnsView {
             a: RawWalletWalkView::new(&mut wallet_a, &mut wallet_a_s0, &mut wallet_a_s_out),
             b: RawWalletWalkView::new(&mut wallet_b, &mut wallet_b_s0, &mut wallet_b_s_out),
@@ -679,6 +725,13 @@ fn build_wallet_columns(
             ),
         },
     )?;
+    if std::env::var_os("NOIDH_ASSEMBLY_LEDGER").is_some() {
+        eprintln!(
+            "[wallet-witness] owners={} fill_ms={:.3}",
+            batch.len(),
+            wallet_fill_started.elapsed().as_secs_f64() * 1000.
+        );
+    }
     Ok(WalletColumns {
         wallet_a: SelectedZkAuthorizationRawWalk {
             committed: wallet_a,
@@ -703,6 +756,296 @@ fn build_wallet_columns(
                 s_out: overflow_b_s_out,
             },
         },
+    })
+}
+
+struct RawWalletWalkView<'a, const N: usize> {
+    committed: [&'a mut [F128]; N],
+    s0: [&'a mut [F128]; 4],
+    s_out: [&'a mut [F128]; 4],
+}
+
+fn split_wallet_columns<'a, const N: usize>(
+    columns: [&'a mut [F128]; N],
+    offset: usize,
+) -> ([&'a mut [F128]; N], [&'a mut [F128]; N]) {
+    let mut left = std::array::from_fn::<_, N, _>(|_| None);
+    let mut right = std::array::from_fn::<_, N, _>(|_| None);
+    for ((column, left), right) in columns.into_iter().zip(&mut left).zip(&mut right) {
+        let (l, r) = column.split_at_mut(offset);
+        *left = Some(l);
+        *right = Some(r);
+    }
+    (left.map(Option::unwrap), right.map(Option::unwrap))
+}
+
+impl<'a, const N: usize> RawWalletWalkView<'a, N> {
+    fn new(
+        committed: &'a mut [Vec<F128>; N],
+        s0: &'a mut [Vec<F128>; 4],
+        s_out: &'a mut [Vec<F128>; 4],
+    ) -> Self {
+        Self {
+            committed: committed.each_mut().map(Vec::as_mut_slice),
+            s0: s0.each_mut().map(Vec::as_mut_slice),
+            s_out: s_out.each_mut().map(Vec::as_mut_slice),
+        }
+    }
+
+    fn split(self, offset: usize) -> (Self, Self) {
+        let (lc, rc) = split_wallet_columns(self.committed, offset);
+        let (ls, rs) = split_wallet_columns(self.s0, offset);
+        let (lo, ro) = split_wallet_columns(self.s_out, offset);
+        (
+            Self {
+                committed: lc,
+                s0: ls,
+                s_out: lo,
+            },
+            Self {
+                committed: rc,
+                s0: rs,
+                s_out: ro,
+            },
+        )
+    }
+
+    fn clone_tile(&self, tx: usize, stride: usize) -> SelectedZkAuthorizationRawWalk<N> {
+        let range = tx * stride..(tx + 1) * stride;
+        SelectedZkAuthorizationRawWalk {
+            committed: std::array::from_fn(|i| self.committed[i][range.clone()].to_vec()),
+            s0: std::array::from_fn(|i| self.s0[i][range.clone()].to_vec()),
+            s_out: std::array::from_fn(|i| self.s_out[i][range.clone()].to_vec()),
+        }
+    }
+
+    fn copy_from(&mut self, source: &SelectedZkAuthorizationRawWalk<N>) {
+        for (destination, source) in self.committed.iter_mut().zip(&source.committed) {
+            destination.copy_from_slice(source);
+        }
+        for (destination, source) in self.s0.iter_mut().zip(&source.s0) {
+            destination.copy_from_slice(source);
+        }
+        for (destination, source) in self.s_out.iter_mut().zip(&source.s_out) {
+            destination.copy_from_slice(source);
+        }
+    }
+}
+
+struct WalletColumnsView<'a> {
+    a: RawWalletWalkView<'a, 6>,
+    b: RawWalletWalkView<'a, 9>,
+    overflow_a: RawWalletWalkView<'a, 6>,
+    overflow_b: RawWalletWalkView<'a, 9>,
+}
+
+impl WalletColumnsView<'_> {
+    fn split(self, left_count: usize, permutations: usize) -> (Self, Self) {
+        let (la, ra) = self.a.split(left_count << WALLET_A_TILE_LOG);
+        let (lb, rb) = self
+            .b
+            .split(left_count * (1 << WALLET_B_TILE_LOG) * permutations);
+        let (loa, roa) = self
+            .overflow_a
+            .split(left_count * WALLET_OVERFLOW_A_SLOTS_PER_TX);
+        let (lob, rob) = self
+            .overflow_b
+            .split(left_count * WALLET_OVERFLOW_B_SLOTS_PER_TX * permutations);
+        (
+            Self {
+                a: la,
+                b: lb,
+                overflow_a: loa,
+                overflow_b: lob,
+            },
+            Self {
+                a: ra,
+                b: rb,
+                overflow_a: roa,
+                overflow_b: rob,
+            },
+        )
+    }
+
+    fn copy_from(&mut self, source: &WalletColumns) {
+        self.a.copy_from(&source.wallet_a);
+        self.b.copy_from(&source.wallet_b);
+        self.overflow_a.copy_from(&source.overflow.wallet_a);
+        self.overflow_b.copy_from(&source.overflow.wallet_b);
+    }
+}
+
+fn fill_verified_wallet_tile(
+    entry: &super::zk_authorization_candidate::SelectedZkAuthorizationVerifiedEntry,
+    hash_version: ProofNodeHashVersion,
+    view: &mut WalletColumnsView<'_>,
+) -> Result<(), SelectedZkAuthorizationRegionError> {
+    let proof = entry.proof();
+    fill_wallet_opening(
+        0,
+        hash_version,
+        &entry.verified().queries,
+        &proof.opening.source_joint_symbols,
+        &proof.opening.source_batch,
+        &proof.source_commitment.cap.hashes,
+        &proof.opening.mid_symbols,
+        &proof.opening.mid_batch,
+        &proof.mid_commitment.cap.hashes,
+        &mut view.a.committed,
+        &mut view.a.s0,
+        &mut view.a.s_out,
+        &mut view.b.committed,
+        &mut view.b.s0,
+        &mut view.b.s_out,
+        &mut view.overflow_a.committed,
+        &mut view.overflow_a.s0,
+        &mut view.overflow_a.s_out,
+        &mut view.overflow_b.committed,
+        &mut view.overflow_b.s0,
+        &mut view.overflow_b.s_out,
+    )
+}
+
+fn wallet_error_at(
+    error: SelectedZkAuthorizationRegionError,
+    index: usize,
+) -> SelectedZkAuthorizationRegionError {
+    use SelectedZkAuthorizationRegionError::*;
+    match error {
+        QueryMapping { query, source, .. } => QueryMapping {
+            tx: index,
+            query,
+            source,
+        },
+        PathExpansion { family, source, .. } => PathExpansion {
+            tx: index,
+            family,
+            source,
+        },
+        MissingExpandedPath { family, leaf, .. } => MissingExpandedPath {
+            tx: index,
+            family,
+            leaf,
+        },
+        LeafDigestMismatch { family, query, .. } => LeafDigestMismatch {
+            tx: index,
+            family,
+            query,
+        },
+        PathRootMismatch { family, query, .. } => PathRootMismatch {
+            tx: index,
+            family,
+            query,
+        },
+        other => other,
+    }
+}
+
+/// Splitting borrowed columns gives each owner exclusive destination storage.
+/// Results are joined in canonical order, including the first reported error.
+fn fill_wallet_tiles<F>(
+    first: usize,
+    count: usize,
+    permutations: usize,
+    view: WalletColumnsView<'_>,
+    fill: &F,
+) -> Result<(), SelectedZkAuthorizationRegionError>
+where
+    F: Fn(usize, WalletColumnsView<'_>) -> Result<(), SelectedZkAuthorizationRegionError> + Sync,
+{
+    if count == 0 {
+        return Ok(());
+    }
+    if count == 1 {
+        return fill(first, view).map_err(|error| wallet_error_at(error, first));
+    }
+    let left_count = count / 2;
+    let (left, right) = view.split(left_count, permutations);
+    let (left, right) = rayon::join(
+        || fill_wallet_tiles(first, left_count, permutations, left, fill),
+        || {
+            fill_wallet_tiles(
+                first + left_count,
+                count - left_count,
+                permutations,
+                right,
+                fill,
+            )
+        },
+    );
+    left?;
+    right
+}
+
+fn fill_wallet_columns_parallel(
+    batch: &SelectedZkAuthorizationProofBatch,
+    hash_version: ProofNodeHashVersion,
+    view: WalletColumnsView<'_>,
+) -> Result<(), SelectedZkAuthorizationRegionError> {
+    let permutations = hash_version.permutations_per_node();
+    let version = batch.ghost_entry().verified().owner.version;
+    if (0..batch.len()).any(|tx| batch.entry_for_slot(tx).verified().owner.version != version) {
+        return Err(SelectedZkAuthorizationRegionError::Geometry(
+            "mixed authorization versions",
+        ));
+    }
+    // The legacy assembler copies the complete first ghost tile, including tails.
+    let ghost = (0..batch.len())
+        .find(|&tx| std::ptr::eq(batch.entry_for_slot(tx), batch.ghost_entry()))
+        .map(|tx| {
+            let mut ghost = WalletColumns {
+                wallet_a: view.a.clone_tile(tx, 1 << WALLET_A_TILE_LOG),
+                wallet_b: view
+                    .b
+                    .clone_tile(tx, (1 << WALLET_B_TILE_LOG) * permutations),
+                overflow: SelectedZkAuthorizationOverflow {
+                    hash_version,
+                    wallet_a: view
+                        .overflow_a
+                        .clone_tile(tx, WALLET_OVERFLOW_A_SLOTS_PER_TX),
+                    wallet_b: view
+                        .overflow_b
+                        .clone_tile(tx, WALLET_OVERFLOW_B_SLOTS_PER_TX * permutations),
+                },
+            };
+            fill_verified_wallet_tile(
+                batch.ghost_entry(),
+                hash_version,
+                &mut WalletColumnsView {
+                    a: RawWalletWalkView::new(
+                        &mut ghost.wallet_a.committed,
+                        &mut ghost.wallet_a.s0,
+                        &mut ghost.wallet_a.s_out,
+                    ),
+                    b: RawWalletWalkView::new(
+                        &mut ghost.wallet_b.committed,
+                        &mut ghost.wallet_b.s0,
+                        &mut ghost.wallet_b.s_out,
+                    ),
+                    overflow_a: RawWalletWalkView::new(
+                        &mut ghost.overflow.wallet_a.committed,
+                        &mut ghost.overflow.wallet_a.s0,
+                        &mut ghost.overflow.wallet_a.s_out,
+                    ),
+                    overflow_b: RawWalletWalkView::new(
+                        &mut ghost.overflow.wallet_b.committed,
+                        &mut ghost.overflow.wallet_b.s0,
+                        &mut ghost.overflow.wallet_b.s_out,
+                    ),
+                },
+            )
+            .map_err(|error| wallet_error_at(error, tx))?;
+            Ok(ghost)
+        })
+        .transpose()?;
+    fill_wallet_tiles(0, batch.len(), permutations, view, &|tx, mut view| {
+        let entry = batch.entry_for_slot(tx);
+        if std::ptr::eq(entry, batch.ghost_entry()) {
+            view.copy_from(ghost.as_ref().expect("ghost tile prepared"));
+            Ok(())
+        } else {
+            fill_verified_wallet_tile(entry, hash_version, &mut view)
+        }
     })
 }
 
@@ -876,294 +1219,6 @@ fn build_wallet_columns_reference(
     })
 }
 
-struct RawWalletWalkView<'a, const N: usize> {
-    committed: [&'a mut [F128]; N],
-    s0: [&'a mut [F128]; 4],
-    s_out: [&'a mut [F128]; 4],
-}
-
-fn split_wallet_columns<'a, const N: usize>(
-    columns: [&'a mut [F128]; N],
-    offset: usize,
-) -> ([&'a mut [F128]; N], [&'a mut [F128]; N]) {
-    let mut left = std::array::from_fn::<_, N, _>(|_| None);
-    let mut right = std::array::from_fn::<_, N, _>(|_| None);
-    for ((column, left), right) in columns.into_iter().zip(&mut left).zip(&mut right) {
-        let (l, r) = column.split_at_mut(offset);
-        *left = Some(l);
-        *right = Some(r);
-    }
-    (left.map(Option::unwrap), right.map(Option::unwrap))
-}
-
-impl<'a, const N: usize> RawWalletWalkView<'a, N> {
-    fn new(
-        committed: &'a mut [Vec<F128>; N],
-        s0: &'a mut [Vec<F128>; 4],
-        s_out: &'a mut [Vec<F128>; 4],
-    ) -> Self {
-        Self {
-            committed: committed.each_mut().map(Vec::as_mut_slice),
-            s0: s0.each_mut().map(Vec::as_mut_slice),
-            s_out: s_out.each_mut().map(Vec::as_mut_slice),
-        }
-    }
-
-    fn split(self, offset: usize) -> (Self, Self) {
-        let (lc, rc) = split_wallet_columns(self.committed, offset);
-        let (ls, rs) = split_wallet_columns(self.s0, offset);
-        let (lo, ro) = split_wallet_columns(self.s_out, offset);
-        (
-            Self {
-                committed: lc,
-                s0: ls,
-                s_out: lo,
-            },
-            Self {
-                committed: rc,
-                s0: rs,
-                s_out: ro,
-            },
-        )
-    }
-
-    fn clone_tile(&self, tx: usize, stride: usize) -> SelectedZkAuthorizationRawWalk<N> {
-        let range = tx * stride..(tx + 1) * stride;
-        SelectedZkAuthorizationRawWalk {
-            committed: std::array::from_fn(|i| self.committed[i][range.clone()].to_vec()),
-            s0: std::array::from_fn(|i| self.s0[i][range.clone()].to_vec()),
-            s_out: std::array::from_fn(|i| self.s_out[i][range.clone()].to_vec()),
-        }
-    }
-
-    fn copy_from(&mut self, source: &SelectedZkAuthorizationRawWalk<N>) {
-        for (destination, source) in self.committed.iter_mut().zip(&source.committed) {
-            destination.copy_from_slice(source);
-        }
-        for (destination, source) in self.s0.iter_mut().zip(&source.s0) {
-            destination.copy_from_slice(source);
-        }
-        for (destination, source) in self.s_out.iter_mut().zip(&source.s_out) {
-            destination.copy_from_slice(source);
-        }
-    }
-}
-
-struct WalletColumnsView<'a> {
-    a: RawWalletWalkView<'a, 6>,
-    b: RawWalletWalkView<'a, 9>,
-    overflow_a: RawWalletWalkView<'a, 6>,
-    overflow_b: RawWalletWalkView<'a, 9>,
-}
-
-impl WalletColumnsView<'_> {
-    fn split(self, left_count: usize, permutations: usize) -> (Self, Self) {
-        let (la, ra) = self.a.split(left_count << WALLET_A_TILE_LOG);
-        let (lb, rb) = self
-            .b
-            .split(left_count * (1 << WALLET_B_TILE_LOG) * permutations);
-        let (loa, roa) = self
-            .overflow_a
-            .split(left_count * WALLET_OVERFLOW_A_SLOTS_PER_TX);
-        let (lob, rob) = self
-            .overflow_b
-            .split(left_count * WALLET_OVERFLOW_B_SLOTS_PER_TX * permutations);
-        (
-            Self {
-                a: la,
-                b: lb,
-                overflow_a: loa,
-                overflow_b: lob,
-            },
-            Self {
-                a: ra,
-                b: rb,
-                overflow_a: roa,
-                overflow_b: rob,
-            },
-        )
-    }
-
-    fn copy_from(&mut self, source: &WalletColumns) {
-        self.a.copy_from(&source.wallet_a);
-        self.b.copy_from(&source.wallet_b);
-        self.overflow_a.copy_from(&source.overflow.wallet_a);
-        self.overflow_b.copy_from(&source.overflow.wallet_b);
-    }
-}
-
-fn fill_verified_wallet_tile(
-    entry: &super::zk_authorization_candidate::SelectedZkAuthorizationVerifiedEntry,
-    view: &mut WalletColumnsView<'_>,
-) -> Result<(), SelectedZkAuthorizationRegionError> {
-    let proof = entry.proof();
-    fill_wallet_opening(
-        0,
-        entry.verified().owner.version.proof_node_hash_version(),
-        &entry.verified().queries,
-        &proof.opening.source_joint_symbols,
-        &proof.opening.source_batch,
-        &proof.source_commitment.cap.hashes,
-        &proof.opening.mid_symbols,
-        &proof.opening.mid_batch,
-        &proof.mid_commitment.cap.hashes,
-        &mut view.a.committed,
-        &mut view.a.s0,
-        &mut view.a.s_out,
-        &mut view.b.committed,
-        &mut view.b.s0,
-        &mut view.b.s_out,
-        &mut view.overflow_a.committed,
-        &mut view.overflow_a.s0,
-        &mut view.overflow_a.s_out,
-        &mut view.overflow_b.committed,
-        &mut view.overflow_b.s0,
-        &mut view.overflow_b.s_out,
-    )
-}
-
-fn wallet_error_at(
-    error: SelectedZkAuthorizationRegionError,
-    index: usize,
-) -> SelectedZkAuthorizationRegionError {
-    use SelectedZkAuthorizationRegionError::*;
-    match error {
-        QueryMapping { query, source, .. } => QueryMapping {
-            tx: index,
-            query,
-            source,
-        },
-        PathExpansion { family, source, .. } => PathExpansion {
-            tx: index,
-            family,
-            source,
-        },
-        MissingExpandedPath { family, leaf, .. } => MissingExpandedPath {
-            tx: index,
-            family,
-            leaf,
-        },
-        LeafDigestMismatch { family, query, .. } => LeafDigestMismatch {
-            tx: index,
-            family,
-            query,
-        },
-        PathRootMismatch { family, query, .. } => PathRootMismatch {
-            tx: index,
-            family,
-            query,
-        },
-        other => other,
-    }
-}
-
-/// Splitting borrowed columns gives each owner exclusive destination storage.
-/// Results are joined in canonical order, including the first reported error.
-fn fill_wallet_tiles<F>(
-    first: usize,
-    count: usize,
-    permutations: usize,
-    view: WalletColumnsView<'_>,
-    fill: &F,
-) -> Result<(), SelectedZkAuthorizationRegionError>
-where
-    F: Fn(usize, WalletColumnsView<'_>) -> Result<(), SelectedZkAuthorizationRegionError> + Sync,
-{
-    if count == 0 {
-        return Ok(());
-    }
-    if count == 1 {
-        return fill(first, view).map_err(|error| wallet_error_at(error, first));
-    }
-    let left_count = count / 2;
-    let (left, right) = view.split(left_count, permutations);
-    let (left, right) = rayon::join(
-        || fill_wallet_tiles(first, left_count, permutations, left, fill),
-        || {
-            fill_wallet_tiles(
-                first + left_count,
-                count - left_count,
-                permutations,
-                right,
-                fill,
-            )
-        },
-    );
-    left?;
-    right
-}
-
-fn fill_wallet_columns_parallel(
-    batch: &SelectedZkAuthorizationProofBatch,
-    view: WalletColumnsView<'_>,
-) -> Result<(), SelectedZkAuthorizationRegionError> {
-    let version = batch.ghost_entry().verified().owner.version;
-    let hash_version = version.proof_node_hash_version();
-    let permutations = hash_version.permutations_per_node();
-    if (0..batch.len()).any(|tx| batch.entry_for_slot(tx).verified().owner.version != version) {
-        return Err(SelectedZkAuthorizationRegionError::Geometry(
-            "mixed authorization versions",
-        ));
-    }
-    // The legacy assembler copies the complete first ghost tile, including tails.
-    let ghost = (0..batch.len())
-        .find(|&tx| std::ptr::eq(batch.entry_for_slot(tx), batch.ghost_entry()))
-        .map(|tx| {
-            let mut ghost = WalletColumns {
-                wallet_a: view.a.clone_tile(tx, 1 << WALLET_A_TILE_LOG),
-                wallet_b: view
-                    .b
-                    .clone_tile(tx, (1 << WALLET_B_TILE_LOG) * permutations),
-                overflow: SelectedZkAuthorizationOverflow {
-                    hash_version,
-                    wallet_a: view
-                        .overflow_a
-                        .clone_tile(tx, WALLET_OVERFLOW_A_SLOTS_PER_TX),
-                    wallet_b: view
-                        .overflow_b
-                        .clone_tile(tx, WALLET_OVERFLOW_B_SLOTS_PER_TX * permutations),
-                },
-            };
-            fill_verified_wallet_tile(
-                batch.ghost_entry(),
-                &mut WalletColumnsView {
-                    a: RawWalletWalkView::new(
-                        &mut ghost.wallet_a.committed,
-                        &mut ghost.wallet_a.s0,
-                        &mut ghost.wallet_a.s_out,
-                    ),
-                    b: RawWalletWalkView::new(
-                        &mut ghost.wallet_b.committed,
-                        &mut ghost.wallet_b.s0,
-                        &mut ghost.wallet_b.s_out,
-                    ),
-                    overflow_a: RawWalletWalkView::new(
-                        &mut ghost.overflow.wallet_a.committed,
-                        &mut ghost.overflow.wallet_a.s0,
-                        &mut ghost.overflow.wallet_a.s_out,
-                    ),
-                    overflow_b: RawWalletWalkView::new(
-                        &mut ghost.overflow.wallet_b.committed,
-                        &mut ghost.overflow.wallet_b.s0,
-                        &mut ghost.overflow.wallet_b.s_out,
-                    ),
-                },
-            )
-            .map_err(|error| wallet_error_at(error, tx))?;
-            Ok(ghost)
-        })
-        .transpose()?;
-    fill_wallet_tiles(0, batch.len(), permutations, view, &|tx, mut view| {
-        let entry = batch.entry_for_slot(tx);
-        if std::ptr::eq(entry, batch.ghost_entry()) {
-            view.copy_from(ghost.as_ref().expect("ghost tile prepared"));
-            Ok(())
-        } else {
-            fill_verified_wallet_tile(entry, &mut view)
-        }
-    })
-}
-
 #[cfg(test)]
 pub(super) fn assert_parallel_wallet_matches_serial(batch: &SelectedZkAuthorizationProofBatch) {
     let geometry = crate::region_sidecar::selected_zk_block_geometry_for_auth_tiles(batch.len())
@@ -1182,17 +1237,24 @@ pub(super) fn assert_parallel_wallet_matches_serial(batch: &SelectedZkAuthorizat
         .iter()
         .map(|(_, main)| main.clone())
         .collect::<Vec<_>>();
+    let ghost_slots = (0..batch.len())
+        .map(|tx| std::ptr::eq(batch.entry_for_slot(tx), batch.ghost_entry()))
+        .collect::<Vec<_>>();
     let owner = build_split_duplex_union(
         &schedules.owner_layout(),
         schedules.owner_sidecar_layout(),
         ksch256_iv_flat(),
         &owner,
+        &ghost_slots,
+        false,
     );
     let main = build_split_duplex_union(
         &schedules.main_layout(),
         schedules.main_sidecar_layout(),
         ksch256_iv_flat(),
         &main,
+        &ghost_slots,
+        false,
     );
     let actual = build_wallet_columns(
         batch,
@@ -1224,6 +1286,7 @@ pub(super) fn assert_parallel_wallet_matches_serial(batch: &SelectedZkAuthorizat
     equal(&actual.overflow.wallet_b, &reference.overflow.wallet_b);
 }
 
+#[cfg(test)]
 fn copy_tile<const N: usize>(
     columns: &mut [Vec<F128>; N],
     source_base: usize,
@@ -1236,6 +1299,7 @@ fn copy_tile<const N: usize>(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn copy_wallet_tile(
     source_tx: usize,
@@ -1833,6 +1897,177 @@ mod tests {
                 &mut overflow_b_s_out,
             )
             .expect("deterministic one-tile selected wallet columns");
+            {
+                fn repeated<const N: usize>(
+                    source: &SelectedZkAuthorizationRawWalk<N>,
+                    count: usize,
+                    zero: bool,
+                ) -> SelectedZkAuthorizationRawWalk<N> {
+                    let repeat = |column: &Vec<F128>| {
+                        if zero {
+                            vec![F128::ZERO; column.len() * count]
+                        } else {
+                            column.repeat(count)
+                        }
+                    };
+                    SelectedZkAuthorizationRawWalk {
+                        committed: std::array::from_fn(|i| repeat(&source.committed[i])),
+                        s0: std::array::from_fn(|i| repeat(&source.s0[i])),
+                        s_out: std::array::from_fn(|i| repeat(&source.s_out[i])),
+                    }
+                }
+                fn view(columns: &mut WalletColumns) -> WalletColumnsView<'_> {
+                    WalletColumnsView {
+                        a: RawWalletWalkView::new(
+                            &mut columns.wallet_a.committed,
+                            &mut columns.wallet_a.s0,
+                            &mut columns.wallet_a.s_out,
+                        ),
+                        b: RawWalletWalkView::new(
+                            &mut columns.wallet_b.committed,
+                            &mut columns.wallet_b.s0,
+                            &mut columns.wallet_b.s_out,
+                        ),
+                        overflow_a: RawWalletWalkView::new(
+                            &mut columns.overflow.wallet_a.committed,
+                            &mut columns.overflow.wallet_a.s0,
+                            &mut columns.overflow.wallet_a.s_out,
+                        ),
+                        overflow_b: RawWalletWalkView::new(
+                            &mut columns.overflow.wallet_b.committed,
+                            &mut columns.overflow.wallet_b.s0,
+                            &mut columns.overflow.wallet_b.s_out,
+                        ),
+                    }
+                }
+                let reference = WalletColumns {
+                    wallet_a: SelectedZkAuthorizationRawWalk {
+                        committed: wallet_a.clone(),
+                        s0: wallet_a_s0.clone(),
+                        s_out: wallet_a_s_out.clone(),
+                    },
+                    wallet_b: SelectedZkAuthorizationRawWalk {
+                        committed: wallet_b.clone(),
+                        s0: wallet_b_s0.clone(),
+                        s_out: wallet_b_s_out.clone(),
+                    },
+                    overflow: SelectedZkAuthorizationOverflow {
+                        hash_version,
+                        wallet_a: SelectedZkAuthorizationRawWalk {
+                            committed: overflow_a.clone(),
+                            s0: overflow_a_s0.clone(),
+                            s_out: overflow_a_s_out.clone(),
+                        },
+                        wallet_b: SelectedZkAuthorizationRawWalk {
+                            committed: overflow_b.clone(),
+                            s0: overflow_b_s0.clone(),
+                            s_out: overflow_b_s_out.clone(),
+                        },
+                    },
+                };
+                let count = 7;
+                let mut actual = WalletColumns {
+                    wallet_a: repeated(&reference.wallet_a, count, true),
+                    wallet_b: repeated(&reference.wallet_b, count, true),
+                    overflow: SelectedZkAuthorizationOverflow {
+                        hash_version,
+                        wallet_a: repeated(&reference.overflow.wallet_a, count, true),
+                        wallet_b: repeated(&reference.overflow.wallet_b, count, true),
+                    },
+                };
+                let source_batch = SourceBatchedMerkleProof {
+                    siblings: (0..ZK_CAPSULE_PCS_SOURCE_PATH_DEPTH)
+                        .map(|level| hash(100 + level as u64))
+                        .collect(),
+                };
+                let mid_batch = SourceBatchedMerkleProof {
+                    siblings: (0..ZK_CAPSULE_PCS_MID_PATH_DEPTH)
+                        .map(|level| hash(200 + level as u64))
+                        .collect(),
+                };
+                fill_wallet_tiles(
+                    0,
+                    count,
+                    permutations,
+                    view(&mut actual),
+                    &|tx, mut tile| {
+                        if tx % 3 == 0 {
+                            tile.copy_from(&reference);
+                            return Ok(());
+                        }
+                        fill_wallet_opening(
+                            0,
+                            hash_version,
+                            &queries,
+                            &source_symbols,
+                            &source_batch,
+                            &source_cap,
+                            &mid_symbols,
+                            &mid_batch,
+                            &mid_cap,
+                            &mut tile.a.committed,
+                            &mut tile.a.s0,
+                            &mut tile.a.s_out,
+                            &mut tile.b.committed,
+                            &mut tile.b.s0,
+                            &mut tile.b.s_out,
+                            &mut tile.overflow_a.committed,
+                            &mut tile.overflow_a.s0,
+                            &mut tile.overflow_a.s_out,
+                            &mut tile.overflow_b.committed,
+                            &mut tile.overflow_b.s0,
+                            &mut tile.overflow_b.s_out,
+                        )
+                    },
+                )
+                .unwrap();
+                fn equal<const N: usize>(
+                    actual: &SelectedZkAuthorizationRawWalk<N>,
+                    expected: &SelectedZkAuthorizationRawWalk<N>,
+                ) {
+                    assert_eq!(actual.committed, expected.committed);
+                    assert_eq!(actual.s0, expected.s0);
+                    assert_eq!(actual.s_out, expected.s_out);
+                }
+                equal(
+                    &actual.wallet_a,
+                    &repeated(&reference.wallet_a, count, false),
+                );
+                equal(
+                    &actual.wallet_b,
+                    &repeated(&reference.wallet_b, count, false),
+                );
+                equal(
+                    &actual.overflow.wallet_a,
+                    &repeated(&reference.overflow.wallet_a, count, false),
+                );
+                equal(
+                    &actual.overflow.wallet_b,
+                    &repeated(&reference.overflow.wallet_b, count, false),
+                );
+                let error =
+                    fill_wallet_tiles(0, count, permutations, view(&mut actual), &|tx, _| {
+                        if tx == 2 || tx == 5 {
+                            Err(SelectedZkAuthorizationRegionError::PathRootMismatch {
+                                tx: 0,
+                                family: "source",
+                                query: 3,
+                            })
+                        } else {
+                            Ok(())
+                        }
+                    })
+                    .unwrap_err();
+                assert!(matches!(
+                    error,
+                    SelectedZkAuthorizationRegionError::PathRootMismatch {
+                        tx: 2,
+                        query: 3,
+                        ..
+                    }
+                ));
+            }
+
             {
                 fn repeated<const N: usize>(
                     source: &SelectedZkAuthorizationRawWalk<N>,

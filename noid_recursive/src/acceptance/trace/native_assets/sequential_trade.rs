@@ -16,7 +16,7 @@ pub mod payouts;
 pub mod policy;
 
 use super::super::{
-    alloc_block, flat_const, mul, pin_eq, pin_zero, FieldR1csBuilder, LinExpr, F128,
+    alloc_block, flat_const, mul, pin_eq, pin_zero, select_by_bit, FieldR1csBuilder, LinExpr, F128,
 };
 use super::arithmetic::{checked_subtract, extend, less_than, multiply};
 use super::validation::require_nonzero;
@@ -43,7 +43,7 @@ pub(crate) fn select(
     when_zero: &LinExpr,
     when_one: &LinExpr,
 ) -> LinExpr {
-    when_zero.add(&mul(b, flag, &when_zero.add(when_one)))
+    select_by_bit(b, flag, when_zero, when_one)
 }
 
 /// Exact bounded quotient: all supplied coordinates are Boolean unsigned bits.

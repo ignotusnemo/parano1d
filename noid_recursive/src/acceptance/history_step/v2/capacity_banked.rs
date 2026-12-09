@@ -8,6 +8,10 @@
 use super::*;
 use noid_ivc_core::field_circuit::f128_from_u128;
 mod assembly;
+#[cfg(all(feature = "research-wide-state", feature = "research-binary-hash"))]
+mod packed_artifact;
+#[cfg(all(feature = "research-wide-state", feature = "research-binary-hash"))]
+pub use packed_artifact::{PackedNativeRecipe, PackedNativeRuntime};
 mod authorization_origin;
 mod proof_hash_origin;
 pub use proof_hash_origin::{ProofHashOriginCertificate, MAX_PROOF_HASH_ORIGIN_BYTES};
@@ -22,14 +26,26 @@ mod wire;
 pub use assembly::{
     assemble_frozen, derive_assembled_block_vk, prepare_for_pow, prove_built, Built, PreparedForPow,
 };
+#[cfg(all(
+    feature = "research-capacity-fixtures",
+    feature = "research-binary-hash"
+))]
+pub use assembly::{
+    research_assemble_frozen_with_table, research_freeze_packed_ancestry,
+    research_prepare_packed_for_pow, PackedAncestryShape, PackedPredecessor, PackedTerminal,
+};
 pub use authorization_origin::{AuthorizationOriginCertificate, MAX_AUTHORIZATION_ORIGIN_BYTES};
 use bank::install_claim;
 pub use bank::{Bank, Origin, VerifiedOrigin};
 pub use config::{Class, Config};
-use config::{
-    Lane, ACC, BANK, BASE, IO_LEN, MATRIX, ORIGIN, ORIGIN_ACC, ORIGIN_ID, POINT, POST, TIP_CLASS,
-};
+use config::{Lane, BANK, BASE, MATRIX, ORIGIN, ORIGIN_ACC, ORIGIN_ID, POINT, POST, TIP_CLASS};
+#[cfg(feature = "research-capacity-fixtures")]
+pub use decision::verify_matrix_freezing_terminal;
 pub use decision::{verify_terminal, AcceptedTerminal};
+#[cfg(feature = "research-binary-hash")]
+pub use wire::{
+    decode_packed_block_payload, encode_packed_block_payload, packed_block_payload_max_bytes,
+};
 pub use wire::{decode_terminal, encode_terminal, terminal_max_bytes, TERMINAL_VERSION};
 
 const PROOF_DOMAIN: &[u8] = b"history-step-banked-v2";
@@ -81,11 +97,11 @@ impl RuntimeParts {
             .iter()
             .map(|c| config.class(*c).pcs_params())
             .collect();
-        let children = active
+        let children: Vec<_> = active
             .iter()
             .map(|c| child_layouts[c.index()].clone())
             .collect();
-        let parents = active
+        let parents: Vec<_> = active
             .iter()
             .map(|c| parent_layouts[c.index()].clone())
             .collect();
@@ -113,6 +129,32 @@ impl RuntimeParts {
     pub fn parent_vk(&self) -> &LinkRegionSidecarVk {
         &self.parent_vk
     }
+    #[cfg(feature = "research-capacity-fixtures")]
+    pub fn protected_source_ranges(&self, class: Class) -> Vec<(u32, u32)> {
+        let block = self.block_vk(class);
+        let parent = self.parent_vk();
+        let mut ranges = Vec::new();
+        let mut add = |slices: &[noid_ivc_core::public_io::WitnessSlice]| {
+            ranges.extend(
+                slices
+                    .iter()
+                    .map(|slice| (slice.start() as u32, (slice.start() + slice.len()) as u32)),
+            );
+        };
+        add(block.wallet_a().slices());
+        add(block.meta_a().slices());
+        add(block.wallet_b().slices());
+        add(block.meta_b().slices());
+        add(block.owner_c().slices());
+        add(block.main_c().slices());
+        if let Some((leaf, path)) = parent.pcs() {
+            add(leaf.slices());
+            add(path.slices());
+        }
+        add(parent.rec_c().slices());
+        add(&[self.config.io_spec().io_slice]);
+        ranges
+    }
     pub fn block_vk(&self, class: Class) -> &BlockRegionSidecarVk {
         &self.block_vks[class.index()]
     }
@@ -121,6 +163,29 @@ impl RuntimeParts {
     }
     pub fn parent_layout(&self, class: Class) -> &DuplexLayout {
         &self.parent_layouts[class.index()]
+    }
+
+    #[cfg(all(
+        feature = "research-capacity-fixtures",
+        feature = "research-binary-hash"
+    ))]
+    pub fn with_packed_regions(
+        mut self,
+        parent: &LinkRegionSidecarVk,
+        block: &BlockRegionSidecarVk,
+    ) -> Result<Self, V2Error> {
+        if self.config.active_classes() != [Class::Native]
+            || *block
+                != BlockRegionSidecarVk::from_object_registry_slices(
+                    self.config.class(Class::Native).block_geometry(),
+                    block.selected_registry_slices()?,
+                )?
+        {
+            return Err(V2Error::Runtime);
+        }
+        self.parent_vk = parent.clone();
+        self.block_vks[Class::Native.index()] = block.clone();
+        Ok(self)
     }
 }
 
@@ -196,7 +261,8 @@ pub fn derive_runtime_parts(
         let mut next_children = children.clone();
         let mut next_parents = parents.clone();
         for &class in config.active_classes() {
-            let (_, scratch) = parent::shape_only_arm(&runtime, class, vec![F128::ZERO; IO_LEN])?;
+            let (_, scratch) =
+                parent::shape_only_arm(&runtime, class, vec![F128::ZERO; config.io_len()])?;
             next_children[class.index()] = scratch.child.layout;
             next_parents[class.index()] = scratch.parent.layout;
         }

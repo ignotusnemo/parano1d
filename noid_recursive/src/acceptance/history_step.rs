@@ -63,13 +63,27 @@ use crate::region_sidecar::{
 };
 
 mod freezer;
-mod gated_recorder;
+pub(super) mod gated_recorder;
 mod relation;
+#[cfg(feature = "research-binary-hash")]
+pub(crate) use relation::capture_scratch_recording;
 mod runtime_parts_codec;
 pub mod v2;
 mod wire;
 
 pub use crate::acceptance::history_step_bank::HistoryStepMatrixLease;
+#[cfg(all(test, feature = "research-typed-state"))]
+pub(crate) use wire::compiled as compiled_wire;
+#[cfg(feature = "research-binary-hash")]
+pub(crate) use wire::compiled::state_compression_rows;
+#[cfg(feature = "research-binary-hash")]
+pub use wire::compiled::{
+    decode_binary_path_sidecar, decode_binary_path_sidecar_with_layout,
+    decode_packed_state_with_paths, encode_binary_path_sidecar,
+    encode_binary_path_sidecar_with_layout, encode_packed_state_with_paths,
+    packed_state_with_paths_max_bytes, shape_only_packed_state_with_paths, BinaryPathSidecarProof,
+    CompressionIoLayout, PackedStateWithPaths,
+};
 
 /// Single Fiat-Shamir domain for a HistoryStep proof and every replay of that
 /// persisted proof, including the recorded recursive verifier transcript.

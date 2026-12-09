@@ -3,6 +3,17 @@ name = "noid_recursive"
 version.workspace = true
 edition = "2021"
 
+[features]
+research-single-class = []
+research-capacity-fixtures = []
+research-wide-state = ["research-single-class", "research-capacity-fixtures"]
+research-static-auth-padding = ["research-capacity-fixtures"]
+research-static-wallet-constants = ["research-static-auth-padding"]
+research-typed-state = ["noid-ivc-core/research-typed-state"]
+research-financial-route-prefix = []
+research-binary-hash = ["research-typed-state", "noid-ivc-core/research-binary-hash", "noid_poseidon2b/research-binary-hash"]
+research-binary-tail-batch = ["research-binary-hash"]
+
 [dependencies]
 noid_core = { path = "../noid_core" }
 noid_poseidon2b = { path = "../noid_poseidon2b" }

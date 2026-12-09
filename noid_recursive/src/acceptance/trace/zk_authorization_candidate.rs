@@ -746,9 +746,12 @@ pub(in crate::acceptance) fn bind_selected_zk_block_region(
         live_entries: prepared.live_entries,
         ghost_entry: prepared.ghost_entry,
     };
+    let timing = std::env::var_os("NOID_COMPILED_TIMING").is_some();
+    let started = std::time::Instant::now();
     let (canonical, authorization) = batch
         .into_canonical_and_raw_draft()
         .expect("selected raw authorization draft");
+    let draft_time = started.elapsed();
     let allocation = allocate_selected_zk_auth_pcs_region(
         b,
         authorization,
@@ -758,8 +761,17 @@ pub(in crate::acceptance) fn bind_selected_zk_block_region(
         geometry,
     )
     .expect("selected authorization/Meta allocation");
+    let allocation_time = started.elapsed();
     bind_selected_zk_authorization_all_tiles_trace(b, allocation.draft(), &canonical, geometry)
         .expect("selected all-tiles binding");
+    if timing {
+        eprintln!(
+            "[packed-native] selected authorization: draft={:.3} ms allocation={:.3} ms binding={:.3} ms",
+            draft_time.as_secs_f64() * 1000.,
+            (allocation_time - draft_time).as_secs_f64() * 1000.,
+            (started.elapsed() - allocation_time).as_secs_f64() * 1000.,
+        );
+    }
     let (draft, paired) = allocation.into_parts();
     SelectedZkBlockRegionBinding { draft, paired }
 }
@@ -775,6 +787,7 @@ enum ZkAuthorizationAllTilesTraceError {
     },
 }
 
+#[cfg(test)]
 fn visit_all_selected_zk_authorization_tiles<T, E>(
     statements: &[T],
     expected: usize,
@@ -793,12 +806,14 @@ fn visit_all_selected_zk_authorization_tiles<T, E>(
     Ok(())
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 enum ZkAuthorizationBatchVisitError<E> {
     StatementCount { expected: usize, actual: usize },
     Tile { index: usize, source: E },
 }
 
+#[cfg(test)]
 fn preflight_then_visit_all_selected_zk_authorization_tiles<T, E, C>(
     context: &mut C,
     statements: &[T],
@@ -959,13 +974,12 @@ fn bind_selected_zk_authorization_all_tiles_trace(
         })
         .collect::<Vec<_>>();
 
-    // Batch-wide read-only pass before PAD materialization. A malformed
-    // middle/last committed tile or body alias therefore appends zero rows.
-    preflight_then_visit_all_selected_zk_authorization_tiles(
-        b,
-        &preview,
-        geometry.auth_tiles,
-        |b, tile_index, statement| {
+    // Validate the immutable committed columns before appending any row.
+    // Preserve the first failing tile in the canonical order.
+    let checked = preview
+        .iter()
+        .enumerate()
+        .map(|(tile_index, statement)| {
             preflight_zk_authorization_raw_slice_tile_candidate_trace(
                 b,
                 &owner_layout,
@@ -982,26 +996,17 @@ fn bind_selected_zk_authorization_all_tiles_trace(
                 tile_index,
                 statement,
             )
-            .map(|_| ())
-        },
-        |_b, _tile_index, _statement| {},
-    )
-    .map_err(|error| match error {
-        ZkAuthorizationBatchVisitError::StatementCount { expected, actual } => {
-            ZkAuthorizationAllTilesTraceError::StatementCount { expected, actual }
-        }
-        ZkAuthorizationBatchVisitError::Tile { index, source } => {
-            ZkAuthorizationAllTilesTraceError::Tile { index, source }
-        }
-    })?;
+            .map_err(|source| ZkAuthorizationAllTilesTraceError::Tile {
+                index: tile_index,
+                source,
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
 
     // Exactly four constant-pinned PAD statement wires are now safe to add.
     let public = materialize_selected_zk_authorization_statements(b, canonical);
-    for (tile_index, statement) in public.iter().enumerate() {
-        // The append pass is infallible under the immutable inputs just
-        // preflighted. PAD aliases differ only by four freshly
-        // constant-materialized wires, checked by the same helper here.
-        verify_zk_authorization_raw_slice_tile_candidate_trace(
+    for (tile_index, (statement, external)) in public.iter().zip(checked).enumerate() {
+        append_zk_authorization_raw_slice_tile_candidate_trace(
             b,
             &owner_layout,
             &owner_a,
@@ -1016,6 +1021,7 @@ fn bind_selected_zk_authorization_all_tiles_trace(
             overflow,
             tile_index,
             statement,
+            external,
         )
         .expect("selected all-tiles append diverged from read-only preflight");
     }
@@ -1984,6 +1990,7 @@ fn preflight_zk_authorization_raw_slice_tile_candidate_trace(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 fn verify_zk_authorization_raw_slice_tile_candidate_trace(
     b: &mut FieldR1csBuilder,
     owner_layout: &DuplexLayout,
@@ -2003,7 +2010,7 @@ fn verify_zk_authorization_raw_slice_tile_candidate_trace(
     (ZkAuthSplitBridgeCells, ZkAuthorizationCandidateTraceOutput),
     ZkAuthorizationCandidateTraceError,
 > {
-    let mut external = preflight_zk_authorization_raw_slice_tile_candidate_trace(
+    let external = preflight_zk_authorization_raw_slice_tile_candidate_trace(
         b,
         owner_layout,
         owner_a,
@@ -2019,7 +2026,46 @@ fn verify_zk_authorization_raw_slice_tile_candidate_trace(
         tile_index,
         public,
     )?;
+    append_zk_authorization_raw_slice_tile_candidate_trace(
+        b,
+        owner_layout,
+        owner_a,
+        owner_c,
+        main_layout,
+        main_a,
+        main_c,
+        wallet_a,
+        wallet_b,
+        meta_a,
+        meta_b,
+        overflow,
+        tile_index,
+        public,
+        external,
+    )
+}
 
+#[allow(clippy::too_many_arguments)]
+fn append_zk_authorization_raw_slice_tile_candidate_trace(
+    b: &mut FieldR1csBuilder,
+    owner_layout: &DuplexLayout,
+    owner_a: &[WitnessSlice; 2],
+    owner_c: &[WitnessSlice; 4],
+    main_layout: &DuplexLayout,
+    main_a: &[WitnessSlice; 2],
+    main_c: &[WitnessSlice; 4],
+    wallet_a: &[WitnessSlice; ZK_AUTH_WALLET_A_COLUMNS],
+    wallet_b: &[WitnessSlice; ZK_AUTH_WALLET_B_COLUMNS],
+    meta_a: &[WitnessSlice; ZK_AUTH_META_A_COLUMNS],
+    meta_b: &[WitnessSlice; ZK_AUTH_META_B_COLUMNS],
+    overflow: WalletOverflowLayout,
+    tile_index: usize,
+    public: &SelectedZkAuthorizationStatementTrace,
+    mut external: ZkAuthorizationCandidateExternalAliases,
+) -> Result<
+    (ZkAuthSplitBridgeCells, ZkAuthorizationCandidateTraceOutput),
+    ZkAuthorizationCandidateTraceError,
+> {
     let wrapper_start = b.num_wires();
     let cells = view_zk_auth_split_transcript_tile(
         b,

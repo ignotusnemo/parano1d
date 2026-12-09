@@ -110,9 +110,11 @@ pub(super) fn prepare_parent<'a, const TIER: usize>(
             drop(matrix);
             folds[selected.index()] = fold;
             let mut io = parent.proof.io.clone();
-            install_claim(selected, &mut io, &claim)?;
+            let config = runtime.bank.config();
+            install_claim(config, selected, &mut io, &claim)?;
             io[TIP_CLASS] = f128_from_u128(current_class.wire_id() as u128);
-            io[ACC..ACC + 10].copy_from_slice(&block_acc_lanes(&current.end_accumulator));
+            io[config.accumulator_start()..]
+                .copy_from_slice(&block_acc_lanes(&current.end_accumulator));
             runtime.bank.parse(&io)?;
             let mut envelopes = Vec::new();
             let mut scratches = Vec::new();

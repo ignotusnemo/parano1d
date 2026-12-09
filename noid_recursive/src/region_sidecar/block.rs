@@ -196,6 +196,9 @@ impl SelectedZkBlockGeometry {
 }
 
 pub(crate) const fn selected_zk_block_geometry(tier: usize) -> Option<SelectedZkBlockGeometry> {
+    if cfg!(feature = "research-wide-state") && tier == 189 {
+        return Some(candidate_block_geometry(tier, 1020));
+    }
     let geometry = match tier {
         25 => SelectedZkBlockGeometry {
             authorization_version: noid_tx::OwnerAuthorizationVersion::V4,
@@ -257,6 +260,12 @@ pub(crate) const fn selected_zk_block_geometry_with_inputs(
     tier: usize,
     inputs: usize,
 ) -> Option<SelectedZkBlockGeometry> {
+    if cfg!(feature = "research-wide-state")
+        && tier == 189
+        && matches!(inputs, 256 | 384 | 472 | 480 | 504)
+    {
+        return Some(candidate_block_geometry(tier, inputs));
+    }
     if matches!(
         tier,
         63 | 96 | 112 | 120 | 127 | 128 | 176 | 192 | 206 | 207 | 209 | 210 | 211 | 223 | 255
@@ -272,13 +281,13 @@ pub(crate) const fn selected_zk_block_geometry_with_inputs(
 
 pub(crate) fn object_block_geometries() -> impl Iterator<Item = SelectedZkBlockGeometry> {
     [
-        25, 63, 64, 96, 112, 120, 127, 128, 176, 192, 206, 207, 209, 210, 211, 223, 255,
+        25, 63, 64, 96, 112, 120, 127, 128, 176, 189, 192, 206, 207, 209, 210, 211, 223, 255,
     ]
     .into_iter()
     .filter_map(selected_zk_block_geometry)
     .chain(
         [
-            63, 96, 112, 120, 127, 128, 176, 192, 206, 207, 209, 210, 211, 223, 255,
+            63, 96, 112, 120, 127, 128, 176, 189, 192, 206, 207, 209, 210, 211, 223, 255,
         ]
         .into_iter()
         .flat_map(|tier| {
@@ -1113,6 +1122,18 @@ impl BlockRegionPreparation {
 }
 
 impl<'a> BlockRegionProverPlan<'a> {
+    #[cfg(feature = "research-binary-hash")]
+    pub(crate) fn input_states(&self) -> [&'a [Vec<F128>; 4]; 6] {
+        [
+            self.input.wallet_a.s0(),
+            self.input.meta_a.s0(),
+            self.input.wallet_b.s0(),
+            self.input.meta_b.s0(),
+            self.input.owner_c.s0(),
+            self.input.main_c.s0(),
+        ]
+    }
+
     fn new_selected_zk(
         vk: &'a BlockRegionSidecarVk,
         input: &'a BlockRegionProverInput,

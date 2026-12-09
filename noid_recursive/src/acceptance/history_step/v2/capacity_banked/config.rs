@@ -44,6 +44,9 @@ pub struct Config {
 
 impl Config {
     pub fn new(small: V2Config, large: V2Config, native: V2Config) -> Result<Self, V2Error> {
+        let native_log = native.outer_m();
+        let supported_native_log =
+            native_log == 24 || cfg!(feature = "research-wide-state") && native_log == 25;
         if small.authorization_activation().is_none()
             || small.outer_m() != 23
             || large.outer_m() != 24
@@ -54,8 +57,8 @@ impl Config {
             || small.authorization_activation() != large.authorization_activation()
             || small.proof_hash_activation() != large.proof_hash_activation()
             || small.native_header_capacity().is_some() != large.native_header_capacity().is_some()
-            || native.outer_m() != 24
-            || native.pages() != small.pages()
+            || !supported_native_log
+            || native.pages() != small.pages() && !cfg!(feature = "research-single-class")
             || native.schedule() != small.schedule()
             || native.authorization_activation() != small.authorization_activation()
             || native.proof_hash_activation() != small.proof_hash_activation()
@@ -77,6 +80,38 @@ impl Config {
         }
         self.shared_m24 = false;
         Ok(self)
+    }
+
+    pub fn with_packed_native_update(self, height: u64, native: V2Config) -> Result<Self, V2Error> {
+        use Class::Native;
+        if !cfg!(feature = "research-wide-state") {
+            return Err(V2Error::Boundary);
+        }
+        let mut next = self.with_proof_hash_update(height)?;
+        let old = next.class(Native);
+        let old_trade = old.native_sequential_config().ok_or(V2Error::Boundary)?;
+        let new_trade = native.native_sequential_config().ok_or(V2Error::Boundary)?;
+        if old.outer_m() != 24
+            || native.outer_m() != 25
+            || native.schedule() != old.schedule()
+            || native.authorization_activation() != old.authorization_activation()
+            || native.proof_hash_activation() != Some(height)
+            || native.pages() < old.pages()
+            || native.max_live_inputs() < old.max_live_inputs()
+            || native.contract_slots() < old.contract_slots()
+            || native.native_header_capacity() < old.native_header_capacity()
+            || native.native_action_capacity() < old.native_action_capacity()
+            || new_trade.markets < old_trade.markets
+            || new_trade.policies < old_trade.policies
+            || new_trade.funding < old_trade.funding
+        {
+            return Err(V2Error::Boundary);
+        }
+        next.classes[Native.index()] = native;
+        if next.active_classes() != [Native] {
+            return Err(V2Error::Boundary);
+        }
+        Ok(next)
     }
 
     pub fn with_fused_pins(mut self) -> Self {
@@ -152,9 +187,15 @@ impl Config {
                 log2_len: 9,
                 index: 1,
             },
-            io_len: IO_LEN,
+            io_len: self.io_len(),
             claims: Vec::new(),
         }
+    }
+    pub(super) fn accumulator_start(self) -> usize {
+        Lane::for_class(self, Class::Native).live + 1
+    }
+    pub(super) fn io_len(self) -> usize {
+        self.accumulator_start() + 10
     }
     pub(super) fn identity_bytes(self) -> Vec<u8> {
         let mut bytes: Vec<u8> = self
@@ -163,7 +204,14 @@ impl Config {
             .flat_map(V2Config::identity_bytes)
             .collect();
         if self.classes[0].proof_hash_activation().is_some() {
-            bytes.extend_from_slice(b"single-native-class-v1");
+            if self.class(Class::Native).outer_m() == 24 {
+                bytes.extend_from_slice(b"single-native-class-v1");
+            } else {
+                bytes.extend_from_slice(b"single-native-class-research-v1");
+            }
+        }
+        if self.class(Class::Native).outer_m() == 25 {
+            bytes.extend_from_slice(b"virtual-25-source-research-v1");
         }
         if self.fused_pins {
             bytes.extend_from_slice(b"fused-boolean-pins-v1");
@@ -190,8 +238,6 @@ pub(super) const ORIGIN: usize = 16;
 pub(super) const ORIGIN_ID: usize = 18;
 pub(super) const ORIGIN_ACC: usize = 20;
 pub(super) const POINT: usize = 30;
-pub(super) const ACC: usize = 329;
-pub(super) const IO_LEN: usize = ACC + 10;
 
 #[derive(Clone, Copy)]
 pub(super) struct Lane {
@@ -200,23 +246,17 @@ pub(super) struct Lane {
     pub live: usize,
 }
 impl Lane {
-    pub fn for_class(class: Class) -> Self {
-        match class {
-            Class::Small => Self {
-                point: POINT,
-                value: 124,
-                live: 126,
-            },
-            Class::Large => Self {
-                point: 127,
-                value: 225,
-                live: 227,
-            },
-            Class::Native => Self {
-                point: 228,
-                value: 326,
-                live: 328,
-            },
+    pub fn for_class(config: Config, class: Class) -> Self {
+        let point = match class {
+            Class::Small => POINT,
+            Class::Large => 127,
+            Class::Native => 228,
+        };
+        let value = point + 2 * (2 * config.class(class).outer_m() + 1);
+        Self {
+            point,
+            value,
+            live: value + 2,
         }
     }
     pub fn point_len(self) -> usize {
@@ -245,7 +285,12 @@ mod tests {
         };
         let small = ordinary(23, 63);
         let large = ordinary(24, 206);
-        let native = ordinary(24, 63).with_native_sequential_finance(5, 128,
+        let native_log = if cfg!(feature = "research-wide-state") {
+            25
+        } else {
+            24
+        };
+        let native = ordinary(native_log, 63).with_native_sequential_finance(5, 128,
             crate::acceptance::trace::native_assets::sequential_trade::kernel::TradeKernelConfig {
                 markets: 4, policies: 48, funding: 64,
             }).unwrap();
@@ -260,6 +305,10 @@ mod tests {
         assert!(next.for_pages(206).is_err());
         assert_eq!(next.class_from_wire(2).unwrap(), Class::Native);
         assert_eq!(next.class_position(Class::Native).unwrap(), 0);
+        assert_eq!(
+            Lane::for_class(next, Class::Native).point_len(),
+            2 * native_log + 1
+        );
         for class in [Class::Small, Class::Native] {
             let old = previous.class(class);
             let new = next.class(class);

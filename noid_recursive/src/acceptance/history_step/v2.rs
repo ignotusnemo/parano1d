@@ -518,8 +518,58 @@ pub struct FrozenV2 {
     matrix: FieldR1cs,
     witness: Vec<F128>,
     preparations: Preparations,
+    zero_padding_ranges: Vec<(u32, u32)>,
+    extension_product_rows: Vec<[u32; 3]>,
 }
 impl FrozenV2 {
+    pub fn zero_padding_ranges(&self) -> &[(u32, u32)] {
+        &self.zero_padding_ranges
+    }
+    pub fn extension_product_rows(&self) -> &[[u32; 3]] {
+        &self.extension_product_rows
+    }
+    #[cfg(feature = "research-capacity-fixtures")]
+    pub fn research_prove_hash_sidecar<Ch: noid_ivc_core::challenger::Challenger>(
+        &self,
+        challenger: &mut Ch,
+    ) -> Result<(Vec<u8>, Vec<noid_ivc_core::pcs::C1QuirkyDirectClaim>), V2Error> {
+        let parent = self.preparations.parent.certified_c1_prover_plan()?;
+        let block = self.preparations.block.certified_c1_prover_plan()?;
+        let (proof, claims) = crate::region_sidecar::prove_joint_c1_region_sidecar(
+            &parent,
+            &block,
+            &self.witness,
+            challenger,
+        )?;
+        let bytes = crate::region_sidecar::encode_joint_c1_region_sidecar_canonical(
+            self.parent_vk(),
+            self.block_vk(),
+            self.matrix.m,
+            &proof,
+        )?;
+        Ok((bytes, claims))
+    }
+    #[cfg(feature = "research-capacity-fixtures")]
+    pub fn research_verify_hash_sidecar<Ch: noid_ivc_core::challenger::Challenger>(
+        &self,
+        bytes: &[u8],
+        challenger: &mut Ch,
+    ) -> Result<Vec<noid_ivc_core::pcs::C1QuirkyDirectClaim>, V2Error> {
+        let proof = crate::region_sidecar::decode_joint_c1_region_sidecar_canonical(
+            self.parent_vk(),
+            self.block_vk(),
+            self.matrix.m,
+            bytes,
+        )?;
+        crate::region_sidecar::verify_joint_c1_region_sidecar(
+            self.parent_vk(),
+            self.block_vk(),
+            self.matrix.m,
+            &proof,
+            challenger,
+        )
+        .map_err(V2Error::Region)
+    }
     pub fn matrix(&self) -> &FieldR1cs {
         &self.matrix
     }
@@ -824,6 +874,8 @@ fn finish_assembly(
     let preparations = Preparations { parent, block };
     match matrix {
         None => {
+            let zero_padding_ranges = builder.canonical_zero_ranges();
+            let extension_product_rows = builder.extension_product_rows().to_vec();
             let (matrix, witness) = builder.build();
             let (matrix, witness) = crate::acceptance::expand_empty_field_tail(
                 matrix,
@@ -834,6 +886,8 @@ fn finish_assembly(
                 matrix,
                 witness,
                 preparations,
+                zero_padding_ranges,
+                extension_product_rows,
             }))
         }
         Some(matrix) => {

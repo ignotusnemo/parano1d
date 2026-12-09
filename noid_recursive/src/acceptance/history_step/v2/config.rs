@@ -176,7 +176,12 @@ impl V2Config {
         actions: usize,
         trade: TradeKernelConfig,
     ) -> Result<Self, V2Error> {
-        if self.outer_m > 24
+        if self.outer_m
+            > if cfg!(feature = "research-capacity-fixtures") {
+                25
+            } else {
+                24
+            }
             || !(1..=noid_tx::native_assets::market::sequential::MAX_SEQUENTIAL_TRADES)
                 .contains(&trade.policies)
             || !(1..=trade.policies).contains(&trade.markets)

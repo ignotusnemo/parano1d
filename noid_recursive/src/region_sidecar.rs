@@ -621,6 +621,7 @@ impl MerkleRegionFamily {
         stride: usize,
         iv: [F128; 2],
     ) -> Self {
+        #[allow(unreachable_patterns)]
         match version {
             noid_poseidon2b::native::ProofNodeHashVersion::FeedForward => {
                 Self::FeedForwardStrided {
@@ -640,6 +641,7 @@ impl MerkleRegionFamily {
                     iv,
                 }
             }
+            _ => panic!("this algebraic Merkle family requires a Poseidon node hash"),
         }
     }
 

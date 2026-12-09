@@ -11,6 +11,8 @@
 //! keys/counts are derived from query positions, never supplied by the peer.
 //! The decoded proof, transcript and recursive matrices are unchanged.
 
+#[cfg(feature = "research-typed-state")]
+pub(crate) mod compiled;
 mod shared_paths;
 
 use noid_chain::history_step::{
@@ -20,7 +22,7 @@ use noid_chain::history_step::{
 use noid_ivc_core::field::{F128, F256};
 use noid_ivc_core::pcs::basefold::{C1QueryOpening, C1RoundMessage};
 use noid_ivc_core::pcs::{
-    compute_fri_arities, default_fri_queries, fri_commit_layout, C1BaseFoldProof, Commitment,
+    compute_c1_fri_arities, default_fri_queries, fri_commit_layout, C1BaseFoldProof, Commitment,
     PcsParams, RoundCommitment, LOG_PACKING,
 };
 use noid_ivc_core::proof::{C1FieldR1csProof, FieldShape};
@@ -93,7 +95,8 @@ impl BaseFoldWireShape {
         {
             return Err(HistoryStepError::WireEncoding);
         }
-        let arities = compute_fri_arities(log_dim);
+        let arities =
+            compute_c1_fri_arities(log_dim, params.log_inv_rate, params.node_hash_version());
         let (round_commitments, tail_layout) = fri_commit_layout(k_code, &arities);
         let first_arity = arities.first().copied();
         let mut consumed = first_arity.unwrap_or(0);
@@ -392,16 +395,7 @@ pub(super) fn encode_field_proof(
     shared: bool,
 ) -> Result<(), HistoryStepError> {
     let skip = 1usize << shape.k_skip;
-    encode_f256_vec(out, &proof.zerocheck.round1_ab, skip)?;
-    encode_f256_vec(out, &proof.zerocheck.round1_c, skip)?;
-    encode_f256_pair_vec(
-        out,
-        &proof.zerocheck.multilinear_rounds,
-        shape.m - shape.k_skip,
-    )?;
-    put_f256(out, proof.zerocheck.final_a_eval);
-    put_f256(out, proof.zerocheck.final_b_eval);
-    put_f256(out, proof.zerocheck.final_c_eval);
+    encode_zerocheck(out, &proof.zerocheck, skip, shape.m - shape.k_skip)?;
     encode_f256_pair_vec(out, &proof.lincheck.rounds, shape.k_log - shape.k_skip)?;
     encode_f256_vec(out, &proof.lincheck.z_partial, skip)?;
     encode_basefold(
@@ -419,14 +413,7 @@ pub(super) fn decode_field_proof(
     shared: bool,
 ) -> Result<C1FieldR1csProof, HistoryStepError> {
     let skip = 1usize << shape.k_skip;
-    let zerocheck = noid_ivc_core::zerocheck::field_c1::C1ZerocheckProof {
-        round1_ab: decode_f256_vec(reader, skip)?,
-        round1_c: decode_f256_vec(reader, skip)?,
-        multilinear_rounds: decode_f256_pair_vec(reader, shape.m - shape.k_skip)?,
-        final_a_eval: reader.f256()?,
-        final_b_eval: reader.f256()?,
-        final_c_eval: reader.f256()?,
-    };
+    let zerocheck = decode_zerocheck(reader, skip, shape.m - shape.k_skip)?;
     let lincheck = noid_ivc_core::lincheck::c1::C1LincheckProof {
         rounds: decode_f256_pair_vec(reader, shape.k_log - shape.k_skip)?,
         z_partial: decode_f256_vec(reader, skip)?,
@@ -436,6 +423,36 @@ pub(super) fn decode_field_proof(
         zerocheck,
         lincheck,
         pcs_open,
+    })
+}
+
+fn encode_zerocheck(
+    out: &mut Vec<u8>,
+    proof: &noid_ivc_core::zerocheck::field_c1::C1ZerocheckProof,
+    skip: usize,
+    rounds: usize,
+) -> Result<(), HistoryStepError> {
+    encode_f256_vec(out, &proof.round1_ab, skip)?;
+    encode_f256_vec(out, &proof.round1_c, skip)?;
+    encode_f256_pair_vec(out, &proof.multilinear_rounds, rounds)?;
+    put_f256(out, proof.final_a_eval);
+    put_f256(out, proof.final_b_eval);
+    put_f256(out, proof.final_c_eval);
+    Ok(())
+}
+
+fn decode_zerocheck(
+    reader: &mut Reader<'_>,
+    skip: usize,
+    rounds: usize,
+) -> Result<noid_ivc_core::zerocheck::field_c1::C1ZerocheckProof, HistoryStepError> {
+    Ok(noid_ivc_core::zerocheck::field_c1::C1ZerocheckProof {
+        round1_ab: decode_f256_vec(reader, skip)?,
+        round1_c: decode_f256_vec(reader, skip)?,
+        multilinear_rounds: decode_f256_pair_vec(reader, rounds)?,
+        final_a_eval: reader.f256()?,
+        final_b_eval: reader.f256()?,
+        final_c_eval: reader.f256()?,
     })
 }
 
