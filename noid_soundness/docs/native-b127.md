@@ -35,12 +35,12 @@ NOID_PACKED_NATIVE_ARTIFACT_PREFIX=/path/to/packed-native-artifacts \
 ```
 
 The prefix identifies three inputs with the extensions `.parts`, `.recipe`,
-and `.field-r1cs.zst`. The total package size is 54,617,312 bytes. The node
+and `.field-r1cs.zst`. The total package size is 54,659,875 bytes. The node
 checks the following bank at startup and reconstructs its working layout from
 the embedded package.
 
 ```text
-3c578cabdfc3babdaec092c5a1f95cdb1355ac3f7e68f0729207556a37f014a9
+0af921e8a9f92d23ce1102d5e1f4a9b39354f16a41e969856a3767ef21218b28
 ```
 
 The prover builds map coefficients in bounded batches over the fixed matrix.

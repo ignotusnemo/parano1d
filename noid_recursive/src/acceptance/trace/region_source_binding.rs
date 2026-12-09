@@ -4321,8 +4321,8 @@ fn gated_sponge_native_terms(
     terms.extend(t);
 }
 
-/// One transcript suffix relocated into Wallet-A. `region` selects every live
-/// suffix permutation, `carry` selects all but the first, and `first` selects
+/// One transcript suffix relocated into Wallet-A. `absorb` selects the rate
+/// inputs, `carry` selects all but the first permutation, and `first` selects
 /// only the first. The immediately preceding carrier slot stores prefix
 /// capacity lanes in A0/A1 while the first live A0/A1 cells contain prefix
 /// rate lanes plus that slot's dynamic absorb value.
@@ -4330,7 +4330,7 @@ fn gated_sponge_native_terms(
 pub(crate) struct SplitDuplexTailRefs {
     pub(crate) a: [usize; 2],
     pub(crate) c: [usize; STATE_SIZE],
-    pub(crate) region: usize,
+    pub(crate) absorb: [usize; 2],
     pub(crate) carry: usize,
     pub(crate) first: usize,
     pub(crate) consts: [usize; 2],
@@ -4342,7 +4342,10 @@ fn split_duplex_tail_native_terms(refs: &SplitDuplexTailRefs, alpha: F128) -> Ve
     for lane in 0..2 {
         terms.push(RelationTerm {
             coeff: m[lane],
-            factors: vec![ColRef::Fixed(refs.region), ColRef::Committed(refs.a[lane])],
+            factors: vec![
+                ColRef::Fixed(refs.absorb[lane]),
+                ColRef::Committed(refs.a[lane]),
+            ],
         });
         terms.push(RelationTerm {
             coeff: m[lane],
@@ -5026,7 +5029,10 @@ pub(crate) fn union_trace_terms(
         for lane in 0..2 {
             terms.push(RelationTermTrace {
                 coeff: m[lane].clone(),
-                factors: vec![ColRef::Fixed(refs.region), ColRef::Committed(refs.a[lane])],
+                factors: vec![
+                    ColRef::Fixed(refs.absorb[lane]),
+                    ColRef::Committed(refs.a[lane]),
+                ],
             });
             terms.push(RelationTermTrace {
                 coeff: m[lane].clone(),

@@ -484,7 +484,10 @@ fn append_c1_split_duplex_tail_terms(
     for lane in 0..2 {
         output.push(C1RelationTerm {
             coeff: weights[lane],
-            factors: vec![ColRef::Fixed(refs.region), ColRef::Committed(refs.a[lane])],
+            factors: vec![
+                ColRef::Fixed(refs.absorb[lane]),
+                ColRef::Committed(refs.a[lane]),
+            ],
         });
         output.push(C1RelationTerm {
             coeff: weights[lane],

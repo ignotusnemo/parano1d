@@ -448,7 +448,10 @@ fn append_c1_split_tail_terms_trace(
             output,
             &weights[lane],
             [
-                vec![ColRef::Fixed(refs.region), ColRef::Committed(refs.a[lane])],
+                vec![
+                    ColRef::Fixed(refs.absorb[lane]),
+                    ColRef::Committed(refs.a[lane]),
+                ],
                 vec![ColRef::Fixed(refs.consts[lane])],
                 vec![
                     ColRef::Fixed(refs.carry),

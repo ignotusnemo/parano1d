@@ -27,11 +27,13 @@ use noid_ivc_core::field::{F128, F256};
 use noid_ivc_core::pcs::{C1QuirkyDirectClaim, QuirkyDirectClaim};
 use noid_ivc_core::public_io::WitnessSlice;
 use noid_poseidon2b::native::poseidon2b_hash_byte_slices;
+use noid_tx::OwnerAuthorizationVersion;
 
 use crate::acceptance::zk_auth_capsule_schedule::{
-    ZkAuthCapsuleDuplexSchedules, ZK_AUTH_MAIN_PREFIX_SLOTS, ZK_AUTH_MAIN_TAIL_SLOTS,
-    ZK_AUTH_OWNER_PREFIX_SLOTS, ZK_AUTH_OWNER_TAIL_SLOTS, ZK_AUTH_WALLET_A_MAIN_BRIDGE_SLOT,
-    ZK_AUTH_WALLET_A_MAIN_TAIL_BASE, ZK_AUTH_WALLET_A_MID_BASE, ZK_AUTH_WALLET_A_OWNER_BRIDGE_SLOT,
+    zk_auth_region_sidecar_purpose_for_version, ZkAuthCapsuleDuplexSchedules,
+    ZK_AUTH_MAIN_PREFIX_SLOTS, ZK_AUTH_MAIN_TAIL_SLOTS, ZK_AUTH_OWNER_PREFIX_SLOTS,
+    ZK_AUTH_OWNER_TAIL_SLOTS, ZK_AUTH_WALLET_A_MAIN_BRIDGE_SLOT, ZK_AUTH_WALLET_A_MAIN_TAIL_BASE,
+    ZK_AUTH_WALLET_A_MID_BASE, ZK_AUTH_WALLET_A_OWNER_BRIDGE_SLOT,
     ZK_AUTH_WALLET_A_OWNER_TAIL_BASE, ZK_AUTH_WALLET_A_SOURCE_BASE, ZK_AUTH_WALLET_A_TILE_LOG,
 };
 
@@ -247,7 +249,7 @@ impl WalkARegionVk {
         descriptor: WalkARegionDescriptor,
         slices: WalkARegionSlices,
     ) -> Result<Self, RegionSidecarError> {
-        let protocol = Arc::new(canonical_protocol(descriptor)?);
+        let protocol = Arc::new(canonical_protocol(descriptor, &purpose)?);
         let layout_digest = walk_a_layout_digest(descriptor, &protocol);
         let vk = Self {
             purpose,
@@ -306,7 +308,7 @@ impl WalkARegionVk {
         if !self.slices.matches(self.descriptor) {
             return Err(RegionSidecarError::UnsupportedVkShape);
         }
-        let protocol = canonical_protocol(self.descriptor)?;
+        let protocol = canonical_protocol(self.descriptor, &self.purpose)?;
         if self.w_log != protocol.w_log
             || self.fixed != protocol.fixed
             || self.layout_digest != walk_a_layout_digest(self.descriptor, &protocol)
@@ -779,37 +781,62 @@ fn push_split_duplex_tail(
     bridge_slot: usize,
     tail_base: usize,
     block_log: usize,
+    bind_absorb_lanes: bool,
 ) -> SplitDuplexTailRefs {
     let block_slots = 1usize << block_log;
     assert_eq!(tail_base, bridge_slot + 1);
     assert_eq!(layout.slots.len() - prefix_slots, expected_tail_slots);
     assert!(tail_base + expected_tail_slots <= block_slots);
-    let mut region = vec![F128::ZERO; block_slots];
+    let mut absorb: [Vec<F128>; 2] = std::array::from_fn(|_| vec![F128::ZERO; block_slots]);
     let mut carry = vec![F128::ZERO; block_slots];
     let mut first = vec![F128::ZERO; block_slots];
     let mut consts: [Vec<F128>; 2] = std::array::from_fn(|_| vec![F128::ZERO; block_slots]);
-    region[tail_base..tail_base + expected_tail_slots].fill(F128::ONE);
+    if bind_absorb_lanes {
+        // The bridge folds the prefix rate into the first live input pair.
+        // Both lanes at this boundary must carry bound dynamic data.
+        assert!(layout.slots[prefix_slots]
+            .lanes
+            .iter()
+            .all(|lane| matches!(lane, Some(LaneSource::Data(_)))));
+    } else {
+        absorb[0][tail_base..tail_base + expected_tail_slots].fill(F128::ONE);
+    }
     carry[tail_base + 1..tail_base + expected_tail_slots].fill(F128::ONE);
     first[tail_base] = F128::ONE;
     for (local, slot) in layout.slots[prefix_slots..].iter().enumerate() {
         for lane in 0..2 {
-            if let Some(LaneSource::Const(value)) = slot.lanes[lane] {
-                consts[lane][tail_base + local] = flat_of_tower_u128(value);
+            match slot.lanes[lane] {
+                Some(LaneSource::Data(_)) if bind_absorb_lanes => {
+                    absorb[lane][tail_base + local] = F128::ONE;
+                }
+                Some(LaneSource::Const(value)) => {
+                    consts[lane][tail_base + local] = flat_of_tower_u128(value);
+                }
+                _ => {}
             }
         }
     }
     let base = fixed.len();
+    let [absorb0, absorb1] = absorb;
+    let [const0, const1] = consts;
     fixed.extend([
-        FixedPattern::new(block_log, region),
+        FixedPattern::new(block_log, absorb0),
         FixedPattern::new(block_log, carry),
         FixedPattern::new(block_log, first),
-        FixedPattern::new(block_log, consts[0].clone()),
-        FixedPattern::new(block_log, consts[1].clone()),
+        FixedPattern::new(block_log, const0),
+        FixedPattern::new(block_log, const1),
     ]);
+    let second_absorb = if bind_absorb_lanes {
+        let index = fixed.len();
+        fixed.push(FixedPattern::new(block_log, absorb1));
+        index
+    } else {
+        base
+    };
     SplitDuplexTailRefs {
         a: [WALLET_IN0, WALLET_IN0 + 1],
         c: std::array::from_fn(|lane| WALLET_C0 + lane),
-        region: base,
+        absorb: [base, second_absorb],
         carry: base + 1,
         first: base + 2,
         consts: [base + 3, base + 4],
@@ -818,6 +845,7 @@ fn push_split_duplex_tail(
 
 fn canonical_protocol(
     descriptor: WalkARegionDescriptor,
+    purpose: &[u8; 32],
 ) -> Result<CanonicalWalkAProtocol, RegionSidecarError> {
     let protocol = match descriptor {
         WalkARegionDescriptor::Wallet { tx_log, nq_log } => {
@@ -838,7 +866,12 @@ fn canonical_protocol(
                 let w_log = total_slots.trailing_zeros() as usize;
                 preflight_w_log(w_log)?;
 
-                let mut fixed = Vec::with_capacity(18);
+                let bind_absorb_lanes = *purpose
+                    == zk_auth_region_sidecar_purpose_for_version(
+                        b"wallet-a",
+                        OwnerAuthorizationVersion::V5,
+                    );
+                let mut fixed = Vec::with_capacity(if bind_absorb_lanes { 20 } else { 18 });
                 let leaf_refs = vec![
                     push_dense_c1_leaf_family(
                         &mut fixed,
@@ -855,7 +888,11 @@ fn canonical_protocol(
                         block_log,
                     ),
                 ];
-                let schedules = ZkAuthCapsuleDuplexSchedules::selected();
+                let schedules = if bind_absorb_lanes {
+                    ZkAuthCapsuleDuplexSchedules::for_version(OwnerAuthorizationVersion::V5)
+                } else {
+                    ZkAuthCapsuleDuplexSchedules::selected()
+                };
                 let owner_layout = schedules.owner_layout();
                 let main_layout = schedules.main_layout();
                 let split_tails = vec![
@@ -867,6 +904,7 @@ fn canonical_protocol(
                         ZK_AUTH_WALLET_A_OWNER_BRIDGE_SLOT,
                         ZK_AUTH_WALLET_A_OWNER_TAIL_BASE,
                         block_log,
+                        bind_absorb_lanes,
                     ),
                     push_split_duplex_tail(
                         &mut fixed,
@@ -876,6 +914,7 @@ fn canonical_protocol(
                         ZK_AUTH_WALLET_A_MAIN_BRIDGE_SLOT,
                         ZK_AUTH_WALLET_A_MAIN_TAIL_BASE,
                         block_log,
+                        bind_absorb_lanes,
                     ),
                 ];
                 let protocol = CanonicalWalkAProtocol {
@@ -1344,13 +1383,17 @@ fn walk_a_layout_digest(
     push_usize(&mut bytes, protocol.split_tails.len());
     for refs in &protocol.split_tails {
         for index in refs.a.into_iter().chain(refs.c).chain([
-            refs.region,
+            refs.absorb[0],
             refs.carry,
             refs.first,
             refs.consts[0],
             refs.consts[1],
         ]) {
             push_usize(&mut bytes, index);
+        }
+        // Historical keys encode a single shared selector.
+        if refs.absorb[0] != refs.absorb[1] {
+            push_usize(&mut bytes, refs.absorb[1]);
         }
     }
     match protocol.es_sponge.as_ref() {
@@ -1591,12 +1634,75 @@ pub(in crate::region_sidecar) mod tests {
         }
     }
 
+    #[test]
+    fn fork_wallet_absorb_selectors_match_the_native_schedule() {
+        let descriptor = WalkARegionDescriptor::Wallet {
+            tx_log: 0,
+            nq_log: MAX_WALK_A_QUERY_LOG,
+        };
+        let slices = std::array::from_fn(|index| WitnessSlice {
+            log2_len: ZK_AUTH_WALLET_A_TILE_LOG,
+            index,
+        });
+        let wallet_vk = |version| {
+            WalkARegionVk::new_wallet(
+                zk_auth_region_sidecar_purpose_for_version(b"wallet-a", version),
+                0,
+                MAX_WALK_A_QUERY_LOG,
+                slices,
+            )
+            .unwrap()
+        };
+        let legacy = wallet_vk(OwnerAuthorizationVersion::V4);
+        let fork = wallet_vk(OwnerAuthorizationVersion::V5);
+        assert_eq!(fork.descriptor(), descriptor);
+        assert_ne!(fork.layout_digest(), legacy.layout_digest());
+
+        let schedules = ZkAuthCapsuleDuplexSchedules::for_version(OwnerAuthorizationVersion::V5);
+        let tails = [
+            (
+                schedules.owner_layout(),
+                ZK_AUTH_OWNER_PREFIX_SLOTS,
+                ZK_AUTH_WALLET_A_OWNER_TAIL_BASE,
+            ),
+            (
+                schedules.main_layout(),
+                ZK_AUTH_MAIN_PREFIX_SLOTS,
+                ZK_AUTH_WALLET_A_MAIN_TAIL_BASE,
+            ),
+        ];
+        assert_eq!(fork.protocol.split_tails.len(), tails.len());
+        for (index, (layout, prefix, base)) in tails.into_iter().enumerate() {
+            let refs = fork.protocol.split_tails[index];
+            let old_refs = legacy.protocol.split_tails[index];
+            assert_eq!(old_refs.absorb[0], old_refs.absorb[1]);
+            let slots = &layout.slots[prefix..];
+            for lane in 0..2 {
+                let expected = (0usize..1 << ZK_AUTH_WALLET_A_TILE_LOG)
+                    .map(
+                        |slot| match slot.checked_sub(base).and_then(|i| slots.get(i)) {
+                            Some(entry)
+                                if matches!(entry.lanes[lane], Some(LaneSource::Data(_))) =>
+                            {
+                                F128::ONE
+                            }
+                            _ => F128::ZERO,
+                        },
+                    )
+                    .collect::<Vec<_>>();
+                assert_eq!(fork.fixed()[refs.absorb[lane]].table, expected);
+                assert_eq!(expected[base], F128::ONE);
+                assert!(expected[base..base + slots.len()].contains(&F128::ZERO));
+            }
+        }
+    }
+
     fn wallet_fixture() -> Fixture {
         let descriptor = WalkARegionDescriptor::Wallet {
             tx_log: 0,
             nq_log: 0,
         };
-        let protocol = canonical_protocol(descriptor).unwrap();
+        let protocol = canonical_protocol(descriptor, &[0; 32]).unwrap();
         let w = 1usize << protocol.w_log;
         let mut committed = vec![vec![F128::ZERO; w]; WALK_A_WALLET_COMMITTED_COLUMNS];
         let mut s0: [Vec<F128>; 4] = std::array::from_fn(|_| vec![F128::ZERO; w]);
@@ -1649,7 +1755,7 @@ pub(in crate::region_sidecar) mod tests {
                 spine_cap_log: spine.then_some(0),
             }
         };
-        let protocol = canonical_protocol(descriptor).unwrap();
+        let protocol = canonical_protocol(descriptor, &[0; 32]).unwrap();
         let w = 1usize << protocol.w_log;
         let (ghost_s0, ghost_out) = run_perm([F128::ZERO; 4]);
         let mut committed = vec![vec![F128::ZERO; w]; WALK_A_META_COMMITTED_COLUMNS];
@@ -1780,7 +1886,7 @@ pub(in crate::region_sidecar) mod tests {
     }
 
     fn authority_case(fixture: &Fixture, purpose: [u8; 32]) -> AuthorityCase {
-        let protocol = canonical_protocol(fixture.descriptor).unwrap();
+        let protocol = canonical_protocol(fixture.descriptor, &[0; 32]).unwrap();
         let (_, slices) = fixture.packed();
         let vk = fixture.vk(purpose, &slices);
         let committed = fixture
@@ -1976,7 +2082,7 @@ pub(in crate::region_sidecar) mod tests {
     }
 
     fn assert_reference_parity(fixture: &Fixture) {
-        let protocol = canonical_protocol(fixture.descriptor).unwrap();
+        let protocol = canonical_protocol(fixture.descriptor, &[0; 32]).unwrap();
         let committed = fixture
             .committed
             .iter()
@@ -2141,7 +2247,7 @@ pub(in crate::region_sidecar) mod tests {
             RegionSidecarError::UnsupportedVersion
         );
 
-        let meta_protocol = canonical_protocol(meta_vk.descriptor).unwrap();
+        let meta_protocol = canonical_protocol(meta_vk.descriptor, meta_vk.purpose()).unwrap();
         let meta_shape = walk_a_proof_shape(&meta_protocol);
         let meta_offsets = bounded_decode::layout_offsets(&meta_bytes, &meta_shape).unwrap();
         let vec_offsets = meta_offsets
@@ -2161,7 +2267,8 @@ pub(in crate::region_sidecar) mod tests {
             );
         }
 
-        let wallet_protocol = canonical_protocol(wallet_vk.descriptor).unwrap();
+        let wallet_protocol =
+            canonical_protocol(wallet_vk.descriptor, wallet_vk.purpose()).unwrap();
         let wallet_shape = walk_a_proof_shape(&wallet_protocol);
         let wallet_option = bounded_decode::layout_offsets(&wallet_bytes, &wallet_shape)
             .unwrap()
@@ -2530,7 +2637,7 @@ pub(in crate::region_sidecar) mod tests {
     #[test]
     fn precommit_selection_kernel_fails_after_root_and_vk_binding() {
         let fixture = wallet_fixture();
-        let protocol = canonical_protocol(fixture.descriptor).unwrap();
+        let protocol = canonical_protocol(fixture.descriptor, &[0; 32]).unwrap();
         let mut old_prover = FsLaneChallenger::new(b"walk-a-precommit-kernel-v0");
         let beta = old_prover.sample_f128();
         let rho = old_prover.sample_f128_vec(protocol.w_log);
