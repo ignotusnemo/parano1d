@@ -39,7 +39,11 @@ use crate::consensus::{
     checks::{validate_block_slot_conflicts, validate_tx_consensus},
     emission::max_coinbase_value_from_claimable_fee_sum,
     fees::fee_breakdown,
-    header::{validate_header, validate_header_template, validate_header_timeless},
+    forks::{ForkSchedule, ProtocolVersion},
+    header::{
+        asert_anchor_height_with_schedule, validate_header, validate_header_template,
+        validate_header_timeless,
+    },
     params::{
         BLOCK_MAX_ACTIONS, BLOCK_MAX_DISTINCT_SEGMENTS, BLOCK_MAX_LIVE_INPUTS, BLOCK_MAX_TXS,
         BLOCK_MAX_USER_OUTPUTS, BLOCK_MAX_USER_PAGES, LOG_SEGMENT_SIZE,
@@ -48,15 +52,41 @@ use crate::consensus::{
 };
 use crate::state::ChainState;
 
-/// Parameters needed for header chain validation.
+/// A target anchor and its associated ASERT clock reference.
 #[derive(Debug, Clone)]
 pub struct AnchorInfo {
-    /// Height of the ASERT anchor block.
+    /// Clock reference height, which can precede the target anchor.
     pub anchor_height: u64,
-    /// Timestamp of the ASERT anchor block.
+    /// Timestamp at the clock reference height.
     pub anchor_timestamp: u64,
-    /// Difficulty target at the ASERT anchor block.
+    /// Difficulty target at the target anchor.
     pub anchor_target: [u8; 32],
+}
+
+impl AnchorInfo {
+    /// Load the exact reference pair from the candidate's parent ancestry.
+    pub fn from_headers<E>(
+        parent_height: u64,
+        schedule: ForkSchedule,
+        mut header_at: impl FnMut(u64) -> Result<BlockHeader, E>,
+    ) -> Result<Self, E> {
+        let target_height = asert_anchor_height_with_schedule(parent_height, schedule);
+        let target = header_at(target_height)?;
+        let child_height = parent_height.saturating_add(1);
+        let reference = if target_height > 0
+            && schedule.version(child_height) == ProtocolVersion::V2
+            && super::params::asert_parent_reference_active(child_height)
+        {
+            header_at(target_height - 1)?
+        } else {
+            target
+        };
+        Ok(Self {
+            anchor_height: reference.height,
+            anchor_timestamp: reference.timestamp,
+            anchor_target: target.difficulty_target,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

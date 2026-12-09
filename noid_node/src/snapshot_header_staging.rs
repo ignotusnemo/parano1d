@@ -22,7 +22,7 @@ use noid_chain::consensus::params::{
     EPOCH_LENGTH, EXPANSION_HEADER_LOOKBACK, EXPANSION_WINDOW, MEDIAN_TIME_BLOCKS, TX_EPOCH_BLOCKS,
 };
 use noid_chain::consensus::{
-    add_work, asert_anchor_height, block_work, finalized_expansion_window,
+    add_work, block_work, finalized_expansion_window, forks::ACTIVE_SCHEDULE,
 };
 use noid_chain::storage::{MdbxStore, SnapshotHeaderInstallSource, VerifiedHeaderBatchRecord};
 use noid_chain::wire::BLOCK_HEADER_WIRE_SIZE;
@@ -961,23 +961,29 @@ fn validate_next_header(
     }
     let (finalized_active_counts, expansion_len) =
         finalized_active_counts_for_parent(parent.height, window)?;
-    let anchor_height = asert_anchor_height(parent.height);
-    let anchor = window
-        .iter()
-        .find(|ancestor| ancestor.height == anchor_height)
-        .ok_or(SnapshotHeaderStagingError::InvalidCandidate {
-            height: header.height,
-            reason: format!("ASERT anchor h={anchor_height} is outside the validated window"),
-        })?;
+    let anchor = noid_chain::consensus::AnchorInfo::from_headers(
+        parent.height,
+        ACTIVE_SCHEDULE,
+        |height| {
+            window
+                .iter()
+                .find(|ancestor| ancestor.height == height)
+                .copied()
+                .ok_or_else(|| SnapshotHeaderStagingError::InvalidCandidate {
+                    height: header.height,
+                    reason: format!("ASERT anchor h={height} is outside the validated window"),
+                })
+        },
+    )?;
     validate_header_timeless_prehashed_parent(
         header,
         parent,
         parent_id,
         &prev_timestamps[..timestamp_len],
         &finalized_active_counts[..expansion_len],
-        anchor_height,
-        anchor.timestamp,
-        &anchor.difficulty_target,
+        anchor.anchor_height,
+        anchor.anchor_timestamp,
+        &anchor.anchor_target,
     )
     .map_err(|error| match error {
         noid_chain::consensus::ConsensusError::BadParentHash => {
@@ -1110,7 +1116,7 @@ fn consensus_window_len() -> usize {
     usize::try_from(EXPANSION_HEADER_LOOKBACK.saturating_add(1))
         .unwrap_or(usize::MAX)
         .max(MEDIAN_TIME_BLOCKS)
-        .max(usize::try_from(EPOCH_LENGTH).unwrap_or(usize::MAX))
+        .max(usize::try_from(EPOCH_LENGTH.saturating_add(1)).unwrap_or(usize::MAX))
         .max(1)
 }
 
@@ -1364,11 +1370,17 @@ mod tests {
             let mut headers = vec![genesis_header()];
             for height in 1..=1u64 {
                 let parent = *headers.last().expect("genesis");
-                let anchor_height = asert_anchor_height(parent.height);
-                let anchor = headers
-                    .iter()
-                    .find(|header| header.height == anchor_height)
-                    .expect("short fixture anchor");
+                let anchor = noid_chain::consensus::AnchorInfo::from_headers(
+                    parent.height,
+                    ACTIVE_SCHEDULE,
+                    |height| {
+                        headers
+                            .get(height as usize)
+                            .copied()
+                            .ok_or("missing header")
+                    },
+                )
+                .expect("short fixture anchor");
                 let timestamp = parent.timestamp + BLOCK_TIME;
                 let header = BlockHeader {
                     prev_block_hash: hash_block_header(&parent),
@@ -1381,9 +1393,9 @@ mod tests {
                     // it fixed avoids debug-mode PoW work in CI.
                     nonce: 58_902,
                     difficulty_target: next_target(
-                        anchor_height,
-                        anchor.timestamp,
-                        &anchor.difficulty_target,
+                        anchor.anchor_height,
+                        anchor.anchor_timestamp,
+                        &anchor.anchor_target,
                         height,
                         parent.timestamp,
                         timestamp,

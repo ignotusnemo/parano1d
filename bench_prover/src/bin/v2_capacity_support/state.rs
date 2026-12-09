@@ -204,15 +204,13 @@ impl Chain {
         self.anchor_with_schedule(noid_chain::consensus::forks::ACTIVE_SCHEDULE)
     }
     fn anchor_with_schedule(&self, schedule: ForkSchedule) -> AnchorInfo {
-        let h = self.headers[noid_chain::consensus::header::asert_anchor_height_with_schedule(
-            self.parent().height,
-            schedule,
-        ) as usize];
-        AnchorInfo {
-            anchor_height: h.height,
-            anchor_timestamp: h.timestamp,
-            anchor_target: h.difficulty_target,
-        }
+        AnchorInfo::from_headers(self.parent().height, schedule, |height| {
+            self.headers
+                .get(height as usize)
+                .copied()
+                .ok_or("missing header")
+        })
+        .expect("candidate anchor history")
     }
     pub fn load(
         settings: &Settings,

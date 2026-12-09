@@ -30,6 +30,10 @@ pub const PROOF_HASH_ACTIVATION_HEIGHT: Option<u64> =
         MAINNET_PROOF_HASH_ACTIVATION_HEIGHT
     };
 
+pub(crate) const fn asert_parent_reference_active(height: u64) -> bool {
+    matches!(PROOF_HASH_ACTIVATION_HEIGHT, Some(at) if height >= at)
+}
+
 pub const ISOLATED_V2_1_FORK_TESTNET: bool = cfg!(feature = "isolated-v2-1-fork-testnet");
 pub const V2_1_ACTIVATION_HEIGHT: Option<u64> = if ISOLATED_V2_1_FORK_TESTNET {
     Some(24)

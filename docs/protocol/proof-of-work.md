@@ -49,6 +49,10 @@ exact target from the canonical anchor and its parent's height and timestamp.
 Siblings of the same parent have the same target;
 changing a candidate's timestamp cannot change its work.
 
+From the proof-hash upgrade, ASERT measures signed elapsed time from the
+predecessor of the target anchor. The last pre-upgrade block supplies the
+initial target anchor until the next regular epoch boundary.
+
 A timestamp must also be greater than median time past over the previous 11
 headers and no more than 120 seconds ahead of the validating node's wall clock.
 

@@ -56,7 +56,6 @@ use crate::consensus::{
     difficulty::{add_work, block_work},
     epoch_anchor::{tx_epoch_anchor_height_for_child, validate_block_epoch_anchors},
     genesis::genesis_header,
-    header::asert_anchor_height,
     params::{
         BLOCK_MAX_DISTINCT_SEGMENTS, CONSENSUS_FINALITY_DEPTH, EXPANSION_HEADER_LOOKBACK,
         EXPANSION_WINDOW, GENESIS_TARGET, LOG_SEGMENT_SIZE, MEDIAN_TIME_BLOCKS, TX_EPOCH_BLOCKS,
@@ -2796,17 +2795,16 @@ impl MdbxChainContext {
     }
 
     pub fn anchor_info(&self) -> Result<AnchorInfo, MdbxContextError> {
-        let anchor_height = asert_anchor_height(self.tip_height);
-        let anchor_header =
-            self.get_header_from_store(anchor_height)?
-                .ok_or(MdbxContextError::Corrupt(
-                    "canonical ASERT anchor header is missing",
-                ))?;
-        Ok(AnchorInfo {
-            anchor_height,
-            anchor_timestamp: anchor_header.timestamp,
-            anchor_target: anchor_header.difficulty_target,
-        })
+        AnchorInfo::from_headers(
+            self.tip_height,
+            crate::consensus::forks::ACTIVE_SCHEDULE,
+            |height| {
+                self.get_header_from_store(height)?
+                    .ok_or(MdbxContextError::Corrupt(
+                        "canonical ASERT anchor header is missing",
+                    ))
+            },
+        )
     }
 
     /// Check exact equality with the start anchor for the next child block.

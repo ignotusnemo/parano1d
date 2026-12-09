@@ -61,6 +61,8 @@ fn fractional_factor_at_height(frac: u16, height: u64, activation_height: Option
 /// Before v2, the candidate timestamp selects its own target. Starting at v2,
 /// the parent timestamp selects the child's target, so siblings share one
 /// target regardless of their own timestamps.
+/// The clock reference height and timestamp come from the parent of the
+/// target anchor starting at the proof-hash upgrade.
 ///
 /// Inputs and output are 32-byte little-endian 256-bit targets.
 /// Result clamped to `[MIN_TARGET, GENESIS_TARGET]`:
@@ -71,16 +73,16 @@ fn fractional_factor_at_height(frac: u16, height: u64, activation_height: Option
 /// than genesis, never easier. GENESIS_TARGET is calibrated to ~2–3 s/block on
 /// a 12-core laptop at launch.
 pub fn next_target(
-    anchor_height: u64,
-    anchor_timestamp: u64,
+    reference_height: u64,
+    reference_timestamp: u64,
     anchor_target: &[u8; 32],
     height: u64,
     parent_timestamp: u64,
     timestamp: u64,
 ) -> [u8; 32] {
     next_target_with_schedule(
-        anchor_height,
-        anchor_timestamp,
+        reference_height,
+        reference_timestamp,
         anchor_target,
         height,
         parent_timestamp,
@@ -119,9 +121,10 @@ fn next_target_with_activation(
 /// Pre-v2 calls retain the exact legacy integer path, including the established
 /// v1 -> v1.1 coefficient switch. At v2, the child height selects the new
 /// rule, while the parent's height and timestamp determine its target.
+/// The upgraded clock uses signed elapsed time from the supplied reference.
 pub fn next_target_with_schedule(
-    anchor_height: u64,
-    anchor_timestamp: u64,
+    reference_height: u64,
+    reference_timestamp: u64,
     anchor_target: &[u8; 32],
     height: u64,
     parent_timestamp: u64,
@@ -130,8 +133,8 @@ pub fn next_target_with_schedule(
 ) -> [u8; 32] {
     let Some(at) = schedule.v2().filter(|at| height >= at.height()) else {
         return next_target_with_activation(
-            anchor_height,
-            anchor_timestamp,
+            reference_height,
+            reference_timestamp,
             anchor_target,
             height,
             timestamp,
@@ -139,11 +142,15 @@ pub fn next_target_with_schedule(
         );
     };
     let parent_height = height - 1;
-    let actual = parent_timestamp
-        .saturating_sub(anchor_timestamp)
-        .min(i64::MAX as u64) as i128;
+    let actual = if super::params::asert_parent_reference_active(height) {
+        i128::from(parent_timestamp) - i128::from(reference_timestamp)
+    } else {
+        parent_timestamp
+            .saturating_sub(reference_timestamp)
+            .min(i64::MAX as u64) as i128
+    };
     let ideal = schedule
-        .ideal_elapsed(anchor_height, parent_height)
+        .ideal_elapsed(reference_height, parent_height)
         .min(i128::MAX as u128) as i128;
     let halflife = super::params::EPOCH_LENGTH as i128 * at.block_time() as i128;
     let exponent = actual.saturating_sub(ideal).saturating_mul(65536) / halflife;
@@ -344,6 +351,130 @@ mod scheduled_tests {
             next_target_with_schedule(9, 1_000, &anchor_target, 11, 1_060, 1_060, schedule);
         assert_eq!(target_on_time, anchor_target);
         assert!(le256_lt(&target_on_time, &target_late));
+    }
+
+    #[test]
+    #[cfg(feature = "isolated-proof-hash-fork-testnet")]
+    fn proof_hash_upgrade_starts_with_the_last_legacy_target() {
+        use crate::consensus::{forks::ACTIVE_SCHEDULE, genesis_header, AnchorInfo};
+
+        let activation = super::super::params::PROOF_HASH_ACTIVATION_HEIGHT.unwrap();
+        let header_at = |height| {
+            let mut header = genesis_header();
+            header.height = height;
+            header.timestamp = 1_000 + height * 30;
+            header.difficulty_target = [0; 32];
+            header.difficulty_target[24] = 1;
+            header.difficulty_target[0] = height as u8;
+            Ok::<_, ()>(header)
+        };
+
+        let before = AnchorInfo::from_headers(activation - 2, ACTIVE_SCHEDULE, header_at).unwrap();
+        let legacy_height = (activation - 2) / super::super::params::EPOCH_LENGTH
+            * super::super::params::EPOCH_LENGTH;
+        assert_eq!(before.anchor_height, legacy_height);
+        assert_eq!(
+            before.anchor_timestamp,
+            header_at(legacy_height).unwrap().timestamp
+        );
+        assert_eq!(
+            before.anchor_target,
+            header_at(legacy_height).unwrap().difficulty_target
+        );
+
+        let at = AnchorInfo::from_headers(activation - 1, ACTIVE_SCHEDULE, header_at).unwrap();
+        let last = header_at(activation - 1).unwrap();
+        assert_eq!(at.anchor_height, activation - 2);
+        assert_eq!(
+            at.anchor_timestamp,
+            header_at(activation - 2).unwrap().timestamp
+        );
+        assert_eq!(at.anchor_target, last.difficulty_target);
+        assert_eq!(
+            next_target(
+                at.anchor_height,
+                at.anchor_timestamp,
+                &at.anchor_target,
+                activation,
+                last.timestamp,
+                last.timestamp + 30,
+            ),
+            last.difficulty_target
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "isolated-proof-hash-fork-testnet")]
+    fn upgraded_epoch_counts_its_boundary_interval_and_preserves_signed_time() {
+        use crate::consensus::params::{EPOCH_LENGTH, PROOF_HASH_ACTIVATION_HEIGHT};
+        use crate::consensus::{forks::ACTIVE_SCHEDULE, genesis_header, AnchorInfo};
+
+        let activation = PROOF_HASH_ACTIVATION_HEIGHT.unwrap();
+        let boundary = activation.next_multiple_of(EPOCH_LENGTH);
+        let reference_time = 1_000;
+        let header_at = |height| {
+            let mut header = genesis_header();
+            header.height = height;
+            header.timestamp = if height == boundary {
+                reference_time + 34
+            } else {
+                reference_time
+            };
+            header.difficulty_target = [0; 32];
+            header.difficulty_target[24] = 1;
+            header.difficulty_target[0] = height as u8;
+            Ok::<_, ()>(header)
+        };
+        let anchor = AnchorInfo::from_headers(boundary, ACTIVE_SCHEDULE, header_at).unwrap();
+        assert_eq!(anchor.anchor_height, boundary - 1);
+        assert_eq!(anchor.anchor_timestamp, reference_time);
+        assert_eq!(
+            anchor.anchor_target,
+            header_at(boundary).unwrap().difficulty_target
+        );
+
+        let child = boundary + 1;
+        let expected = |clock_error: i64| {
+            target_from_exponent(
+                &anchor.anchor_target,
+                child,
+                ACTIVE_SCHEDULE.v1_1_height(),
+                clock_error * 65536 / super::super::params::halflife_at_height(child) as i64,
+            )
+        };
+        let computed = |parent_time, child_time| {
+            next_target_with_schedule(
+                anchor.anchor_height,
+                anchor.anchor_timestamp,
+                &anchor.anchor_target,
+                child,
+                parent_time,
+                child_time,
+                ACTIVE_SCHEDULE,
+            )
+        };
+        assert_eq!(
+            computed(reference_time + 34, reference_time + 60),
+            expected(4)
+        );
+        assert_eq!(
+            computed(reference_time + 34, reference_time + 64),
+            expected(4)
+        );
+        assert_eq!(
+            computed(reference_time - 1, reference_time + 60),
+            expected(-31)
+        );
+        assert!(le256_lt(
+            &computed(reference_time - 1, reference_time + 60),
+            &computed(reference_time, reference_time + 60),
+        ));
+        let missing_reference = AnchorInfo::from_headers(boundary, ACTIVE_SCHEDULE, |height| {
+            (height == boundary)
+                .then(|| header_at(height).unwrap())
+                .ok_or("missing reference")
+        });
+        assert!(matches!(missing_reference, Err("missing reference")));
     }
 }
 

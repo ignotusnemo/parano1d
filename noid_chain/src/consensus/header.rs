@@ -12,7 +12,7 @@ use crate::block_header::BlockHeader;
 use crate::consensus::{
     difficulty::next_target,
     expected_child_log_slots,
-    params::{CONSENSUS_FINALITY_DEPTH, EPOCH_LENGTH},
+    params::{CONSENSUS_FINALITY_DEPTH, EPOCH_LENGTH, PROOF_HASH_ACTIVATION_HEIGHT},
     pow::{block_id, validate_pow},
     timestamps::{validate_future_drift, validate_median_time_past},
     ConsensusError,
@@ -264,12 +264,9 @@ fn validate_header_inner(
     Ok(())
 }
 
-/// Determine the ASERT anchor for a given chain tip.
-///
-/// The anchor is the block at the most recent epoch boundary:
-/// `anchor_height = largest H ≤ current_height where H % EPOCH_LENGTH == 0`.
-/// The v2 interval starts from its actual predecessor until the next regular
-/// epoch boundary, avoiding a difficulty discontinuity from the old interval.
+/// Target anchor for the next child. Regular anchors are multiples of the
+/// epoch length. The v2 and proof-hash upgrades seed their first epochs from
+/// the preceding block's accepted target.
 pub fn asert_anchor_height(current_height: u64) -> u64 {
     asert_anchor_height_with_schedule(current_height, super::forks::ACTIVE_SCHEDULE)
 }
@@ -279,9 +276,13 @@ pub fn asert_anchor_height_with_schedule(
     schedule: super::forks::ForkSchedule,
 ) -> u64 {
     let regular = (current_height / EPOCH_LENGTH) * EPOCH_LENGTH;
-    match schedule.v2() {
-        Some(at) if current_height >= at.height() - 1 => regular.max(at.height() - 1),
-        _ => regular,
+    let Some(at) = schedule.v2().filter(|at| current_height >= at.height() - 1) else {
+        return regular;
+    };
+    let anchor = regular.max(at.height() - 1);
+    match PROOF_HASH_ACTIVATION_HEIGHT {
+        Some(activation) if current_height >= activation - 1 => anchor.max(activation - 1),
+        _ => anchor,
     }
 }
 
