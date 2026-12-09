@@ -393,11 +393,12 @@ impl TemplateBuilder {
             finance_config.filter(|_| noid_chain::consensus::params::v2_1_active(height))
         {
             use noid_recursive::acceptance::history_step::v2::capacity_banked::Class;
-            let mut classes = vec![Class::Small];
-            if self.large_v2_mining && config.is_active(Class::Large) {
-                classes.push(Class::Large);
-            }
-            classes.push(Class::Native);
+            let classes: Vec<_> = config
+                .active_classes()
+                .iter()
+                .copied()
+                .filter(|class| *class != Class::Large || self.large_v2_mining)
+                .collect();
             let budgets: Vec<_> = classes
                 .iter()
                 .map(|class| v2_selection_budget(config.class(*class), height))

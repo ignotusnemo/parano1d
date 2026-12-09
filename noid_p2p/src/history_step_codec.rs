@@ -325,8 +325,13 @@ mod tests {
 
     fn terminal(height: u64, semantic_id: [u8; 32], fill: u8) -> Vec<u8> {
         let mut bytes = Vec::new();
+        let class = if noid_chain::history_step::history_step_class_is_active(height, 1) {
+            1
+        } else {
+            noid_chain::history_step::history_step_placeholder_class_id(height)
+        };
         bytes.extend_from_slice(
-            &HistoryStepTerminalMetadata::new(height, semantic_id, 1)
+            &HistoryStepTerminalMetadata::new(height, semantic_id, class)
                 .unwrap()
                 .encode_prefix(),
         );

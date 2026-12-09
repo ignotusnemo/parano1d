@@ -1306,7 +1306,7 @@ fn accepted_history_step_class_slot(
                 && semantic_id == crate::block_header::semantic_header_id(header))
             .then_some(class)
         }
-        None => Some(0),
+        None => Some(crate::history_step::history_step_placeholder_class_id(header.height).into()),
     }
 }
 
@@ -1361,7 +1361,7 @@ fn read_history_step_proof_object(
     semantic_id: [u8; 32],
     proof_class: u8,
 ) -> Result<Option<Vec<u8>>, StoreError> {
-    if proof_class >= crate::history_step::history_step_class_count(height) {
+    if !crate::history_step::history_step_class_is_active(height, proof_class) {
         return Ok(None);
     }
     let table = txn.open_table(Some(T_HISTORY_STEP_PROOF_OBJECTS))?;
@@ -5949,6 +5949,30 @@ mod tests {
     }
 
     #[test]
+    fn proof_hash_suffix_marker_uses_the_class_at_its_own_height() {
+        let Some(fork) = crate::consensus::params::PROOF_HASH_ACTIVATION_HEIGHT else {
+            return;
+        };
+        let parent = crate::consensus::genesis_header();
+        for (height, class) in [(fork - 1, 0), (fork, 2), (fork + 1, 2)] {
+            let header = block(&parent, height, 7).header;
+            let placeholder = accepted_history_step_class_slot(&header, 0, None).unwrap();
+            assert_eq!(placeholder, class);
+            let marker =
+                encode_recursive_suffix_marker(&header, placeholder, fork + 2, [3; 32]).unwrap();
+            assert_eq!(
+                recursive_suffix_marker_authority(
+                    &marker,
+                    height,
+                    crate::block_header::semantic_header_id(&header),
+                    Some(class),
+                ),
+                Some((fork + 2, [3; 32]))
+            );
+        }
+    }
+
+    #[test]
     fn v2_empty_large_block_is_retained_and_reopened_with_its_exact_class() {
         if !crate::consensus::params::ISOLATED_V2_FORK_TESTNET {
             return;
@@ -6225,9 +6249,10 @@ mod tests {
     fn proof_object_cache_prunes_by_bounded_height_window() {
         let directory = tempfile::tempdir().unwrap();
         let store = MdbxStore::open(directory.path()).unwrap();
+        let class_at = crate::history_step::history_step_placeholder_class_id;
         let old = terminal(1, [1; 32], 0);
-        let retained = terminal(100, [2; 32], 0);
-        let tip = terminal(200, [3; 32], 0);
+        let retained = terminal(100, [2; 32], class_at(100));
+        let tip = terminal(200, [3; 32], class_at(200));
 
         let txn = store.db.begin_rw_txn().unwrap();
         archive_history_step_proof_object(&txn, &old).unwrap();
@@ -6242,14 +6267,14 @@ mod tests {
         );
         assert_eq!(
             store
-                .get_history_step_proof_object(100, [2; 32], 0)
+                .get_history_step_proof_object(100, [2; 32], class_at(100))
                 .unwrap()
                 .as_deref(),
             Some(retained.as_slice())
         );
         assert_eq!(
             store
-                .get_history_step_proof_object(200, [3; 32], 0)
+                .get_history_step_proof_object(200, [3; 32], class_at(200))
                 .unwrap()
                 .as_deref(),
             Some(tip.as_slice())

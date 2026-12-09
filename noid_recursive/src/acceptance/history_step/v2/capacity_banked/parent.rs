@@ -52,9 +52,10 @@ pub(super) fn prepare_parent<'a, const TIER: usize>(
             {
                 return Err(V2Error::Boundary);
             }
+            let initial_class = runtime.bank.config().active_classes()[0];
             let prior_io = runtime
                 .bank
-                .initial_io(origin, Class::Small, &origin.boundary);
+                .initial_io(origin, initial_class, &origin.boundary);
             let mut envelopes = Vec::new();
             let mut scratches = Vec::new();
             for &arm in runtime.bank.config().active_classes() {
@@ -63,7 +64,7 @@ pub(super) fn prepare_parent<'a, const TIER: usize>(
                 scratches.push(scratch);
             }
             Ok(PreparedParent {
-                selected: Class::Small,
+                selected: initial_class,
                 current: current_class,
                 envelopes,
                 scratch: scratches,

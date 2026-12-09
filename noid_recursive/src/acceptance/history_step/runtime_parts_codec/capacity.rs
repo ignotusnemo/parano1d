@@ -2,7 +2,7 @@ use super::*;
 use crate::acceptance::history_step::v2::{capacity_banked as bank, V2Config, V2Error};
 
 const MAGIC: &[u8; 8] = b"O1V21K01";
-const PROOF_HASH_MAGIC: &[u8; 8] = b"O1V5K001";
+const PROOF_HASH_MAGIC: &[u8; 8] = b"O1V5K002";
 
 fn flags(config: bank::Config) -> u64 {
     u64::from(config.fused_pins())
@@ -157,8 +157,8 @@ fn encode_proof_hash(parts: &bank::RuntimeParts) -> Result<Vec<u8>, V2Error> {
     out.extend_from_slice(PROOF_HASH_MAGIC);
     out.extend_from_slice(&(noid_tx::experimental_object::OBJECT_VERSION as u64).to_le_bytes());
     out.extend_from_slice(&flags(config).to_le_bytes());
-    // Retain the predecessor capacities as transition metadata. Only the two
-    // active classes have a block key or a recursive transcript in this bank.
+    // Retain the predecessor capacities for transition checks. Only Native
+    // has a block key and recursive transcript in this bank.
     for class in bank::Class::ALL {
         put_explicit_v2_config(&mut out, config.class(class));
     }
@@ -212,27 +212,18 @@ fn decode_proof_hash(encoded: &[u8]) -> Result<bank::RuntimeParts, V2Error> {
     if proof_hash_header(&mut reader)? != config {
         return Err(encoding().into());
     }
-    let mut blocks = Vec::new();
-    let mut children = Vec::new();
-    let mut parents = Vec::new();
-    for &class in config.active_classes() {
-        blocks.push(BlockRegionSidecarVk::from_object_registry_slices(
-            config.class(class).block_geometry(),
-            read_block_slices(&mut reader)?,
-        )?);
-        children.push(read_layout(&mut reader)?);
-        parents.push(read_layout(&mut reader)?);
-    }
+    let block = BlockRegionSidecarVk::from_object_registry_slices(
+        config.class(bank::Class::Native).block_geometry(),
+        read_block_slices(&mut reader)?,
+    )?;
+    let child = read_layout(&mut reader)?;
+    let parent = read_layout(&mut reader)?;
     reader.finish()?;
     let parts = bank::RuntimeParts::new(
         config,
-        [blocks[0].clone(), blocks[0].clone(), blocks[1].clone()],
-        [
-            children[0].clone(),
-            children[0].clone(),
-            children[1].clone(),
-        ],
-        [parents[0].clone(), parents[0].clone(), parents[1].clone()],
+        std::array::from_fn(|_| block.clone()),
+        std::array::from_fn(|_| child.clone()),
+        std::array::from_fn(|_| parent.clone()),
     )?;
     if parts.encode_compact()? != encoded {
         return Err(encoding().into());

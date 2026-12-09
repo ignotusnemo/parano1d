@@ -65,12 +65,16 @@ impl RuntimeParts {
                 return Err(V2Error::Runtime);
             }
         }
-        if !config.is_active(Class::Large)
-            && (block_vks[1] != block_vks[0]
-                || child_layouts[1] != child_layouts[0]
-                || parent_layouts[1] != parent_layouts[0])
-        {
-            return Err(V2Error::Layout);
+        let native = Class::Native.index();
+        for class in [Class::Small, Class::Large] {
+            let i = class.index();
+            if !config.is_active(class)
+                && (block_vks[i] != block_vks[native]
+                    || child_layouts[i] != child_layouts[native]
+                    || parent_layouts[i] != parent_layouts[native])
+            {
+                return Err(V2Error::Layout);
+            }
         }
         let active = config.active_classes();
         let params: Vec<_> = active
@@ -85,10 +89,13 @@ impl RuntimeParts {
             .iter()
             .map(|c| parent_layouts[c.index()].clone())
             .collect();
-        let geometry = if config.is_active(Class::Large) {
-            HistoryStepParentGeometry::three_classes(&params, children, parents)?
-        } else {
-            HistoryStepParentGeometry::new(&params, children, parents)?
+        let geometry = match params.as_slice() {
+            [only] => HistoryStepParentGeometry::single(
+                only,
+                child_layouts[native].clone(),
+                parent_layouts[native].clone(),
+            )?,
+            _ => HistoryStepParentGeometry::three_classes(&params, children, parents)?,
         };
         let parent_vk = geometry.canonical_vk(&config.io_spec())?;
         Ok(Self {
@@ -170,8 +177,11 @@ pub fn derive_runtime_parts(
     config: Config,
     mut block_vks: [BlockRegionSidecarVk; 3],
 ) -> Result<RuntimeParts, V2Error> {
-    if !config.is_active(Class::Large) {
-        block_vks[1] = block_vks[0].clone();
+    let native = Class::Native.index();
+    for class in [Class::Small, Class::Large] {
+        if !config.is_active(class) {
+            block_vks[class.index()] = block_vks[native].clone();
+        }
     }
     let mut children = std::array::from_fn(|_| placeholder_history_step_recording_layout(1 << 14));
     let mut parents = children.clone();
@@ -190,9 +200,11 @@ pub fn derive_runtime_parts(
             next_children[class.index()] = scratch.child.layout;
             next_parents[class.index()] = scratch.parent.layout;
         }
-        if !config.is_active(Class::Large) {
-            next_children[1] = next_children[0].clone();
-            next_parents[1] = next_parents[0].clone();
+        for class in [Class::Small, Class::Large] {
+            if !config.is_active(class) {
+                next_children[class.index()] = next_children[native].clone();
+                next_parents[class.index()] = next_parents[native].clone();
+            }
         }
         if next_children == children && next_parents == parents {
             return Ok(parts);

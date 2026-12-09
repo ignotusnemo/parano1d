@@ -287,9 +287,11 @@ fn embed_capacity_pack(
                     render_const_pin(seal.shape().const_pin), render_digest(seal.statement_digest()), seal.canonical_bytes(),
                 );
             }
-            if !runtime_metadata.bank().config().is_active(Class::Large) {
-                // The stable array slot has no blob and is never opened.
-                seals[Class::Large.index()] = seals[Class::Small.index()].clone();
+            for class in [Class::Small, Class::Large] {
+                if !runtime_metadata.bank().config().is_active(class) {
+                    // Retired slots carry no matrix. Their seals are unused.
+                    seals[class.index()] = seals[Class::Native.index()].clone();
+                }
             }
             checks.write(&staged);
             write_if_changed(&generated, format!(

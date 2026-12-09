@@ -16,9 +16,9 @@ use std::{
 };
 
 const MAGIC: &[u8; 8] = b"O1V21BN1";
-const PROOF_HASH_MAGIC: &[u8; 8] = b"O1V5BN01";
+const PROOF_HASH_MAGIC: &[u8; 8] = b"O1V5BN02";
 const PREFIX: usize = 8 + 3 * 32 + 4;
-const PROOF_HASH_PREFIX: usize = 8 + 2 * 32 + 4;
+const PROOF_HASH_PREFIX: usize = 8 + 32 + 4;
 pub const V21_METADATA_FILE: &str = "v21-runtime-metadata.bin";
 pub const V21_METADATA_MAX_BYTES: usize =
     PREFIX + noid_recursive::HISTORY_STEP_RUNTIME_PARTS_COMPACT_MAX_BYTES;

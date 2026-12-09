@@ -17,6 +17,7 @@ pub const HISTORY_STEP_TERMINAL_SHARED_PATH_VERSION: u8 = 5;
 pub const HISTORY_STEP_TERMINAL_V2_VERSION: u8 = 7;
 pub const HISTORY_STEP_V2_CLASS_COUNT: u8 = 2;
 pub const HISTORY_STEP_V2_1_CLASS_COUNT: u8 = 3;
+pub const HISTORY_STEP_NATIVE_CLASS_ID: u8 = 2;
 
 pub const fn history_step_terminal_wire_version(height: u64) -> u8 {
     history_step_terminal_wire_version_with_schedule(height, ACTIVE_SCHEDULE)
@@ -51,13 +52,32 @@ pub const HISTORY_STEP_TIER_SLOT_COUNT: u8 = 4;
 /// so the parent tier never reaches the class id.
 pub const HISTORY_STEP_CLASS_COUNT: u8 = HISTORY_STEP_TIER_SLOT_COUNT;
 
-/// Cheap metadata bound; the pinned recursive bank performs proof acceptance.
+/// Exclusive upper bound on class IDs. Use `history_step_class_is_active`
+/// when checking an ID because the active range can be sparse.
 pub const fn history_step_class_count(height: u64) -> u8 {
     history_step_class_count_with_protocol_schedule(
         height,
         ACTIVE_SCHEDULE,
         crate::consensus::params::V2_1_ACTIVATION_HEIGHT,
     )
+}
+
+pub const fn history_step_class_is_active(height: u64, class: u8) -> bool {
+    class < history_step_class_count(height)
+        && proof_hash_class_is_active(
+            height,
+            class,
+            crate::consensus::params::PROOF_HASH_ACTIVATION_HEIGHT,
+        )
+}
+
+/// Class ID for metadata that represents no individual proof.
+pub const fn history_step_placeholder_class_id(height: u64) -> u8 {
+    if history_step_class_is_active(height, 0) {
+        0
+    } else {
+        HISTORY_STEP_NATIVE_CLASS_ID
+    }
 }
 
 pub const fn history_step_class_count_with_schedule(height: u64, schedule: ForkSchedule) -> u8 {
@@ -230,10 +250,14 @@ fn validate_proof_hash_class(
     class: u8,
     activation: Option<u64>,
 ) -> Result<(), HistoryStepTerminalMetadataError> {
-    if activation.is_some_and(|at| height >= at) && class == 1 {
+    if !proof_hash_class_is_active(height, class, activation) {
         return Err(HistoryStepTerminalMetadataError::InvalidClassId { actual: class });
     }
     Ok(())
+}
+
+const fn proof_hash_class_is_active(height: u64, class: u8, activation: Option<u64>) -> bool {
+    !matches!(activation, Some(at) if height >= at) || class == HISTORY_STEP_NATIVE_CLASS_ID
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -264,28 +288,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn proof_hash_boundary_retires_large_without_renumbering_native() {
+    fn proof_hash_boundary_only_accepts_native_without_renumbering() {
         for activation in [Some(40), None] {
             for height in [39, 40, 41] {
                 for class in [0, 1, 2] {
                     assert_eq!(
                         validate_proof_hash_class(height, class, activation).is_ok(),
-                        activation.is_none() || height < 40 || class != 1
+                        activation.is_none() || height < 40 || class == 2
                     );
                 }
             }
         }
         if crate::consensus::params::PROOF_HASH_ACTIVATION_HEIGHT == Some(40) {
-            assert!(HistoryStepTerminalMetadata::new(39, [0; 32], 1).is_ok());
-            assert!(HistoryStepTerminalMetadata::new(40, [0; 32], 1).is_err());
             let native = HistoryStepTerminalMetadata::new(40, [0; 32], 2).unwrap();
             assert_eq!(
                 HistoryStepTerminalMetadata::decode_prefix(&native.encode_prefix()).unwrap(),
                 native
             );
-            let mut retired = native.encode_prefix();
-            retired[41] = 1;
-            assert!(HistoryStepTerminalMetadata::decode_prefix(&retired).is_err());
+            for class in [0, 1] {
+                assert!(HistoryStepTerminalMetadata::new(39, [0; 32], class).is_ok());
+                assert!(HistoryStepTerminalMetadata::new(40, [0; 32], class).is_err());
+                let mut retired = native.encode_prefix();
+                retired[41] = class;
+                assert!(HistoryStepTerminalMetadata::decode_prefix(&retired).is_err());
+            }
         }
     }
 
@@ -365,9 +391,13 @@ mod tests {
     #[test]
     fn terminal_encoding_activates_at_its_own_height_not_the_tip_height() {
         for height in [0, 1, 41, 42, 43, u64::MAX] {
-            let mut bytes = HistoryStepTerminalMetadata::new(height, [7; 32], 0)
-                .unwrap()
-                .encode_prefix();
+            let mut bytes = HistoryStepTerminalMetadata::new(
+                height,
+                [7; 32],
+                history_step_placeholder_class_id(height),
+            )
+            .unwrap()
+            .encode_prefix();
             for activation in [None, Some(0), Some(42), Some(u64::MAX)] {
                 for version in 0..=u8::MAX {
                     bytes[0] = version;
@@ -396,9 +426,10 @@ mod tests {
 
     #[test]
     fn truncated_prefixes_are_rejected_for_both_schedules() {
-        let bytes = HistoryStepTerminalMetadata::new(42, [7; 32], 0)
-            .unwrap()
-            .encode_prefix();
+        let bytes =
+            HistoryStepTerminalMetadata::new(42, [7; 32], history_step_placeholder_class_id(42))
+                .unwrap()
+                .encode_prefix();
         for activation in [None, Some(42)] {
             for length in 0..HISTORY_STEP_TERMINAL_BINDING_BYTES {
                 assert_eq!(

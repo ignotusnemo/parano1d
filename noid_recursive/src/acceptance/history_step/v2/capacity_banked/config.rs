@@ -10,12 +10,12 @@ use noid_ivc_core::public_io::WitnessSlice;
 pub enum Class {
     Small = 0,
     Large = 1,
-    Native = 2,
+    Native = noid_chain::history_step::HISTORY_STEP_NATIVE_CLASS_ID,
 }
 
 impl Class {
     pub const ALL: [Self; 3] = [Self::Small, Self::Large, Self::Native];
-    pub const PROOF_HASH_CLASSES: [Self; 2] = [Self::Small, Self::Native];
+    pub const PROOF_HASH_CLASSES: [Self; 1] = [Self::Native];
     pub const fn index(self) -> usize {
         self as usize
     }
@@ -26,7 +26,7 @@ impl Class {
         match id {
             0 => Ok(Self::Small),
             1 => Ok(Self::Large),
-            2 => Ok(Self::Native),
+            noid_chain::history_step::HISTORY_STEP_NATIVE_CLASS_ID => Ok(Self::Native),
             _ => Err(V2Error::Io),
         }
     }
@@ -110,8 +110,8 @@ impl Config {
     pub fn class(self, class: Class) -> V2Config {
         self.classes[class.index()]
     }
-    /// Stable class IDs are retained across the proof-hash boundary. Large
-    /// belongs only to the predecessor profile after that boundary.
+    /// The proof-hash successor uses the Native relation for every block.
+    /// The Native wire ID is preserved across the boundary.
     pub fn active_classes(self) -> &'static [Class] {
         if self.classes[0].proof_hash_activation().is_some() {
             &Class::PROOF_HASH_CLASSES
@@ -162,6 +162,9 @@ impl Config {
             .into_iter()
             .flat_map(V2Config::identity_bytes)
             .collect();
+        if self.classes[0].proof_hash_activation().is_some() {
+            bytes.extend_from_slice(b"single-native-class-v1");
+        }
         if self.fused_pins {
             bytes.extend_from_slice(b"fused-boolean-pins-v1");
         }
@@ -226,7 +229,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn proof_hash_profile_retires_large_and_preserves_native_wire_id() {
+    fn proof_hash_profile_uses_native_for_all_blocks() {
         let schedule = noid_chain::consensus::forks::ForkSchedule::new(
             Some(5),
             noid_chain::consensus::forks::V2Activation::new(10, 30),
@@ -250,11 +253,13 @@ mod tests {
         let next = previous.with_proof_hash_update(40).unwrap();
         assert_eq!(previous.active_classes(), &Class::ALL);
         assert_eq!(previous.class_from_wire(1).unwrap(), Class::Large);
-        assert_eq!(next.active_classes(), &[Class::Small, Class::Native]);
+        assert_eq!(next.active_classes(), &[Class::Native]);
+        assert!(next.class_from_wire(0).is_err());
         assert!(next.class_from_wire(1).is_err());
+        assert_eq!(next.for_pages(63).unwrap(), Class::Native);
         assert!(next.for_pages(206).is_err());
         assert_eq!(next.class_from_wire(2).unwrap(), Class::Native);
-        assert_eq!(next.class_position(Class::Native).unwrap(), 1);
+        assert_eq!(next.class_position(Class::Native).unwrap(), 0);
         for class in [Class::Small, Class::Native] {
             let old = previous.class(class);
             let new = next.class(class);

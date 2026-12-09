@@ -488,7 +488,9 @@ mod tests {
     }
 
     fn terminal_bytes(offer: &SnapshotOffer, semantic_header_id: [u8; 32]) -> Vec<u8> {
-        HistoryStepTerminalMetadata::new(offer.snapshot.boundary.height, semantic_header_id, 0)
+        let height = offer.snapshot.boundary.height;
+        let class = noid_chain::history_step::history_step_placeholder_class_id(height);
+        HistoryStepTerminalMetadata::new(height, semantic_header_id, class)
             .unwrap()
             .encode_prefix()
             .to_vec()

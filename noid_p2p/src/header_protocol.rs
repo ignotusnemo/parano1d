@@ -8,7 +8,7 @@ use noid_chain::{
     block::BLOCK_WIRE_HEADER_OFFSET,
     block_header::{block_id, semantic_header_id},
     consensus::wire_limits::history_step_terminal_bytes_limit,
-    history_step::{history_step_class_count, HistoryStepTerminalMetadata},
+    history_step::{history_step_class_is_active, HistoryStepTerminalMetadata},
     AcceptedBlockBundle, BlockHeader, BLOCK_HEADER_WIRE_SIZE,
 };
 use thiserror::Error;
@@ -234,7 +234,7 @@ impl HeaderInventoryRecord {
         if self.terminal.is_some_and(|terminal| {
             terminal.claim.height != self.header.height
                 || terminal.claim.semantic_header_id != semantic_header_id(&self.header)
-                || terminal.claim.proof_class >= history_step_class_count(self.header.height)
+                || !history_step_class_is_active(self.header.height, terminal.claim.proof_class)
                 || terminal.encoded_len == 0
                 || terminal.encoded_len as usize
                     > history_step_terminal_bytes_limit(self.header.height)
@@ -416,7 +416,7 @@ impl HeaderAnnouncement {
         {
             return Err(HeaderAnnounceError::TerminalClaimMismatch);
         }
-        if self.terminal.claim.proof_class >= history_step_class_count(self.header.height) {
+        if !history_step_class_is_active(self.header.height, self.terminal.claim.proof_class) {
             return Err(HeaderAnnounceError::InvalidProofClass(
                 self.terminal.claim.proof_class,
             ));
@@ -491,10 +491,12 @@ mod tests {
             header,
             transactions: Vec::new(),
         };
-        let mut terminal = HistoryStepTerminalMetadata::new(height, semantic_header_id(&header), 0)
-            .unwrap()
-            .encode_prefix()
-            .to_vec();
+        let class = noid_chain::history_step::history_step_placeholder_class_id(height);
+        let mut terminal =
+            HistoryStepTerminalMetadata::new(height, semantic_header_id(&header), class)
+                .unwrap()
+                .encode_prefix()
+                .to_vec();
         terminal.push(0xA5);
         AcceptedBlockBundle::try_from_parts(block.to_bytes(), terminal).unwrap()
     }
@@ -504,7 +506,12 @@ mod tests {
         let Some(activation) = noid_chain::consensus::params::V2_ACTIVATION_HEIGHT else {
             return;
         };
-        for height in [activation - 1, activation, activation + 1, activation - 1] {
+        let fork = noid_chain::consensus::params::PROOF_HASH_ACTIVATION_HEIGHT;
+        let heights = [activation - 1, activation, activation + 1, activation - 1];
+        for height in heights
+            .into_iter()
+            .chain(fork.into_iter().flat_map(|at| [at - 1, at, at + 1]))
+        {
             let accepted = bundle_at_height(height);
             let original = HeaderAnnouncement::from_accepted_bundle(
                 &accepted,
@@ -514,7 +521,11 @@ mod tests {
             for class in 0..=4 {
                 let mut announcement = original;
                 announcement.terminal.claim.proof_class = class;
-                let valid = class < history_step_class_count(height);
+                let valid = if fork.is_some_and(|at| height >= at) {
+                    class == 2
+                } else {
+                    class < noid_chain::history_step::history_step_class_count(height)
+                };
                 assert_eq!(announcement.validate().is_ok(), valid);
                 assert_eq!(
                     HeaderInventoryRecord::from_announcement(announcement)

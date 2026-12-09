@@ -21,7 +21,7 @@ pub const MAINNET_V2_ACTIVATION_HEIGHT: u64 = 210_537;
 /// Unified v2.1 activation, estimated for November 4, 2026 at 04:00 UTC.
 /// H246421 at timestamp 1792776344 plus 32949 target intervals of 30 seconds.
 pub const MAINNET_V2_1_ACTIVATION_HEIGHT: Option<u64> = Some(279_370);
-/// Reserved proof-hash upgrade. A public-network activation has not been set.
+/// Proof-hash and single Native matrix upgrade.
 pub const MAINNET_PROOF_HASH_ACTIVATION_HEIGHT: Option<u64> = None;
 pub const PROOF_HASH_ACTIVATION_HEIGHT: Option<u64> =
     if cfg!(feature = "isolated-proof-hash-fork-testnet") {
@@ -29,6 +29,7 @@ pub const PROOF_HASH_ACTIVATION_HEIGHT: Option<u64> =
     } else {
         MAINNET_PROOF_HASH_ACTIVATION_HEIGHT
     };
+
 pub const ISOLATED_V2_1_FORK_TESTNET: bool = cfg!(feature = "isolated-v2-1-fork-testnet");
 pub const V2_1_ACTIVATION_HEIGHT: Option<u64> = if ISOLATED_V2_1_FORK_TESTNET {
     Some(24)

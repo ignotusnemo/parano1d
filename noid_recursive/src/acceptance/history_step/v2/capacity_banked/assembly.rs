@@ -52,24 +52,19 @@ mod selector_tests {
     use super::*;
 
     #[test]
-    fn proof_hash_selector_binds_sparse_wire_ids_and_rejects_large() {
-        for selected in Class::PROOF_HASH_CLASSES {
-            for claimed in [0, 1, 2, 3] {
-                let mut builder = FieldR1csBuilder::new();
-                let wire = builder.alloc_f128(f128_from_u128(claimed));
-                let selectors = parent_selector(
-                    &mut builder,
-                    &LinExpr::from_wire(wire),
-                    selected,
-                    &Class::PROOF_HASH_CLASSES,
-                );
-                assert_eq!(selectors.len(), 2);
-                let (matrix, witness) = builder.build();
-                assert_eq!(
-                    matrix.satisfies(&witness),
-                    claimed == selected.wire_id() as u128
-                );
-            }
+    fn proof_hash_selector_binds_the_native_wire_id() {
+        for claimed in [0, 1, 2, 3] {
+            let mut builder = FieldR1csBuilder::new();
+            let wire = builder.alloc_f128(f128_from_u128(claimed));
+            let selectors = parent_selector(
+                &mut builder,
+                &LinExpr::from_wire(wire),
+                Class::Native,
+                &Class::PROOF_HASH_CLASSES,
+            );
+            assert_eq!(selectors.len(), 1);
+            let (matrix, witness) = builder.build();
+            assert_eq!(matrix.satisfies(&witness), claimed == 2);
         }
     }
 }

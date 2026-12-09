@@ -250,7 +250,7 @@ impl HistoryProtocolRuntime {
         if self.uses_finance_runtime(height) {
             let config = self.finance_at(height)?.bank().config();
             Ok((
-                config.class(v21::Class::Small),
+                config.class(config.active_classes()[0]),
                 config
                     .is_active(v21::Class::Large)
                     .then(|| config.class(v21::Class::Large)),
